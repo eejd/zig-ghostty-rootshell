@@ -10,6 +10,14 @@ const global = @import("../global.zig");
 
 const log = std.log.scoped(.shadertoy);
 
+/// Explicit opt-in for bundled cursor shaders. A finite duration alone
+/// doesn't imply a shader leaves the terminal unchanged between moves.
+pub const CursorEffect = enum {
+    none,
+    trail,
+    overlay,
+};
+
 /// Metadata extracted from shader source during loading.
 /// Used to determine animation behavior and optimization strategies.
 pub const ShaderMetadata = struct {
@@ -17,6 +25,7 @@ pub const ShaderMetadata = struct {
     cursor_animation_duration: ?f32,
     /// True if shader uses iTime for continuous full-screen effects (not just cursor).
     is_continuous: bool,
+    cursor_effect: CursorEffect = .none,
 };
 
 /// A loaded shader with its compiled source and metadata.
@@ -57,6 +66,15 @@ pub fn analyzeShader(src: []const u8) ShaderMetadata {
         } else if (metadata.cursor_animation_duration.? >= 10.0) {
             // Very long duration = treat as continuous
             metadata.is_continuous = true;
+        }
+    }
+
+    if (uses_cursor and !metadata.is_continuous and metadata.cursor_animation_duration != null) {
+        const header = std.mem.sliceTo(src, '\n');
+        if (std.mem.eql(u8, header, "// rootshell: cursor-trail")) {
+            metadata.cursor_effect = .trail;
+        } else if (std.mem.eql(u8, header, "// rootshell: cursor-overlay")) {
+            metadata.cursor_effect = .overlay;
         }
     }
 
@@ -343,7 +361,7 @@ pub fn loadFromFile(
 
         // SpirV pointer must be aligned to 4 bytes since we expect
         // a slice of words.
-        var list: std.ArrayListAligned(u8, .of(u32)) = .empty;
+        var list: std.array_list.Aligned(u8, .of(u32)) = .empty;
         try list.appendSlice(alloc, stream.written());
         break :spirv list.items;
     };
@@ -442,8 +460,8 @@ pub const SpirvLog = struct {
         const debug = try shader.getDebugInfoLog();
         self.info = "";
         self.debug = "";
-        if (info.len > 0) self.info = try self.alloc.dupeZ(u8, info);
-        if (debug.len > 0) self.debug = try self.alloc.dupeZ(u8, debug);
+        if (info.len > 0) self.info = try self.alloc.dupeSentinel(u8, info, 0);
+        if (debug.len > 0) self.debug = try self.alloc.dupeSentinel(u8, debug, 0);
     }
 
     fn fromProgram(self: *SpirvLog, program: *glslang.Program) !void {
@@ -451,8 +469,8 @@ pub const SpirvLog = struct {
         const debug = try program.getDebugInfoLog();
         self.info = "";
         self.debug = "";
-        if (info.len > 0) self.info = try self.alloc.dupeZ(u8, info);
-        if (debug.len > 0) self.debug = try self.alloc.dupeZ(u8, debug);
+        if (info.len > 0) self.info = try self.alloc.dupeSentinel(u8, info, 0);
+        if (debug.len > 0) self.debug = try self.alloc.dupeSentinel(u8, debug, 0);
     }
 };
 
@@ -560,7 +578,7 @@ fn spvCross(
         return error.SpvcFailed;
     }
 
-    return try alloc.dupeZ(u8, std.mem.sliceTo(result, 0));
+    return try alloc.dupeSentinel(u8, std.mem.sliceTo(result, 0), 0);
 }
 
 /// Convert ShaderToy shader to null-terminated glsl for testing.
@@ -676,7 +694,7 @@ test "shadertoy to msl" {
     try spirvFromGlsl(&buf.writer, null, src);
 
     // TODO: Replace this with an aligned version of Writer.Allocating
-    var spvlist: std.ArrayListAligned(u8, .of(u32)) = .empty;
+    var spvlist: std.array_list.Aligned(u8, .of(u32)) = .empty;
     defer spvlist.deinit(alloc);
     try spvlist.appendSlice(alloc, buf.written());
 
@@ -696,7 +714,7 @@ test "shadertoy to glsl" {
     try spirvFromGlsl(&buf.writer, null, src);
 
     // TODO: Replace this with an aligned version of Writer.Allocating
-    var spvlist: std.ArrayListAligned(u8, .of(u32)) = .empty;
+    var spvlist: std.array_list.Aligned(u8, .of(u32)) = .empty;
     defer spvlist.deinit(alloc);
     try spvlist.appendSlice(alloc, buf.written());
 
@@ -726,6 +744,14 @@ test "analyzeShader cursor with duration" {
     const metadata = analyzeShader(src);
     try testing.expectEqual(@as(?f32, 0.5), metadata.cursor_animation_duration);
     try testing.expectEqual(false, metadata.is_continuous);
+}
+
+test "analyzeShader only optimizes explicitly marked finite cursor effects" {
+    const src = "const float DURATION = 0.35; float age = iTime - iTimeCursorChange;";
+    try std.testing.expectEqual(CursorEffect.none, analyzeShader(src).cursor_effect);
+    try std.testing.expectEqual(CursorEffect.trail, analyzeShader("// rootshell: cursor-trail\n" ++ src).cursor_effect);
+    try std.testing.expectEqual(CursorEffect.overlay, analyzeShader("// rootshell: cursor-overlay\n" ++ src).cursor_effect);
+    try std.testing.expectEqual(CursorEffect.none, analyzeShader("// rootshell: cursor-trail\nfloat age = iTime - iTimeCursorChange;").cursor_effect);
 }
 
 test "analyzeShader continuous time-based" {

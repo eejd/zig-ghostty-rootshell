@@ -48,6 +48,8 @@ pub const Step = struct {
         type: mtl.MTLPrimitiveType,
         vertex_count: usize,
         instance_count: usize = 1,
+        /// ROOTSHELL-DAMAGE: the first instance to draw.
+        base_instance: usize = 0,
     };
 };
 
@@ -80,7 +82,7 @@ pub fn begin(
 
             attachment.setProperty(
                 "loadAction",
-                @intFromEnum(@as(
+                @backingInt(@as(
                     mtl.MTLLoadAction,
                     if (at.clear_color != null)
                         .clear
@@ -90,7 +92,7 @@ pub fn begin(
             );
             attachment.setProperty(
                 "storeAction",
-                @intFromEnum(mtl.MTLStoreAction.store),
+                @backingInt(mtl.MTLStoreAction.store),
             );
             attachment.setProperty("texture", switch (at.target) {
                 .texture => |t| t.texture.value,
@@ -212,14 +214,26 @@ pub fn step(self: *const Self, s: Step) void {
     // Draw!
     self.encoder.msgSend(
         void,
-        objc.sel("drawPrimitives:vertexStart:vertexCount:instanceCount:"),
+        objc.sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
         .{
-            @intFromEnum(s.draw.type),
+            @backingInt(s.draw.type),
             @as(c_ulong, 0),
             @as(c_ulong, s.draw.vertex_count),
             @as(c_ulong, s.draw.instance_count),
+            @as(c_ulong, s.draw.base_instance),
         },
     );
+}
+
+/// ROOTSHELL-DAMAGE: clip the steps that follow to a rectangle of the
+/// target, in pixels from its top left.
+pub fn setScissor(self: *const Self, x: usize, y: usize, width: usize, height: usize) void {
+    self.encoder.msgSend(void, objc.sel("setScissorRect:"), .{mtl.MTLScissorRect{
+        .x = x,
+        .y = y,
+        .width = width,
+        .height = height,
+    }});
 }
 
 /// Complete this render pass.

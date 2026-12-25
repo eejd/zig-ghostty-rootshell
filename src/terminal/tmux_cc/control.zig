@@ -18,6 +18,18 @@ const ProbeEchoMatcher = @import("probe_echo.zig").ProbeEchoMatcher;
 /// filters incoming notifications by this name.
 pub const title_subscription_name = "ghostty_title";
 
+/// Name of the control-mode subscription to each window's layout (tmux 3.8
+/// JSON layouts). A floating pane dragged or raised by another client changes
+/// the layout without a `%layout-change`; the subscription reports it.
+/// ROOTSHELL-TMUX (id=tmux-floating-panes)
+pub const layout_subscription_name = "ghostty_layout";
+
+/// The pane user option a client sets on a floating pane it minimized
+/// (`set -p @rootshell-minimized 1`): tmux has no hidden floating panes, so
+/// clients keep the state on the pane, and the layout subscription reports it.
+/// ROOTSHELL-TMUX (id=tmux-floating-panes)
+pub const minimized_option = "@rootshell-minimized";
+
 /// Privacy-safe last-error code surfaced to the iOS debug snapshot
 /// (`ghostty_surface_tmux_debug_snapshot`). Shared by the control `Parser` and
 /// the `Viewer` so a single u8 in the snapshot can explain WHY the channel
@@ -1233,10 +1245,10 @@ pub const Notification = union(enum) {
             try writer.writeAll(@tagName(@as(TagType, self)));
             try writer.writeAll(" = ");
 
-            inline for (info.fields) |u_field| {
-                if (self == @field(TagType, u_field.name)) {
-                    const value = @field(self, u_field.name);
-                    switch (u_field.type) {
+            inline for (info.field_names, info.field_types) |u_name, u_type| {
+                if (self == @field(TagType, u_name)) {
+                    const value = @field(self, u_name);
+                    switch (u_type) {
                         []const u8 => try writer.print("\"{s}\"", .{std.mem.trim(u8, value, " \t\r\n")}),
                         else => try writer.print("{any}", .{value}),
                     }

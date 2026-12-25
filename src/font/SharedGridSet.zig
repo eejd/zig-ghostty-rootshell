@@ -189,15 +189,15 @@ fn collection(
         // A buffer we use to store the font names for logging.
         var name_buf: [256]u8 = undefined;
 
-        inline for (@typeInfo(Style).@"enum".fields) |field| {
-            const style = @field(Style, field.name);
+        inline for (@typeInfo(Style).@"enum".field_names) |field| {
+            const style = @field(Style, field);
             for (key.descriptorsForStyle(style)) |desc| {
                 {
                     var disco_it = try disco.discover(self.alloc, desc);
                     defer disco_it.deinit();
                     if (try disco_it.next()) |face| {
                         log.info("font {s}: {s}", .{
-                            field.name,
+                            field,
                             try face.name(&name_buf),
                         });
 
@@ -228,7 +228,7 @@ fn collection(
                     defer disco_it.deinit();
                     if (try disco_it.next()) |face| {
                         log.info("font {s}: {s}", .{
-                            field.name,
+                            field,
                             try face.name(&name_buf),
                         });
 
@@ -244,7 +244,7 @@ fn collection(
                 }
 
                 log.warn("font-family {s} not found: {s}", .{
-                    field.name,
+                    field,
                     desc.family.?,
                 });
             }
@@ -257,8 +257,13 @@ fn collection(
     // the configured styles.
     try c.completeStyles(self.alloc, config.@"font-synthetic-style");
 
+    // ROOTSHELL: with no font-family, the font-variation keys apply to the
+    // built-in faces. Empty otherwise, so fallback use is unchanged.
+    const builtin_variations = key.builtin_variations;
+    const bold_default: []const font.face.Variation = &.{.{ .id = .init("wght"), .value = 700 }};
+
     // Our built-in font will be used as a backup
-    _ = try c.add(
+    const builtin_regular = try c.add(
         self.alloc,
         try .init(
             self.font_lib,
@@ -271,6 +276,12 @@ fn collection(
             .size_adjustment = font.default_fallback_adjustment,
         },
     );
+    if (builtin_variations[@backingInt(Style.regular)].len > 0) {
+        try (try c.getFace(builtin_regular)).setVariations(
+            builtin_variations[@backingInt(Style.regular)],
+            load_options.faceOptions(),
+        );
+    }
     try (try c.getFace(try c.add(
         self.alloc,
         try .init(
@@ -284,10 +295,10 @@ fn collection(
             .size_adjustment = font.default_fallback_adjustment,
         },
     ))).setVariations(
-        &.{.{ .id = .init("wght"), .value = 700 }},
+        if (builtin_variations[@backingInt(Style.bold)].len > 0) builtin_variations[@backingInt(Style.bold)] else bold_default,
         load_options.faceOptions(),
     );
-    _ = try c.add(
+    const builtin_italic = try c.add(
         self.alloc,
         try .init(
             self.font_lib,
@@ -300,6 +311,12 @@ fn collection(
             .size_adjustment = font.default_fallback_adjustment,
         },
     );
+    if (builtin_variations[@backingInt(Style.italic)].len > 0) {
+        try (try c.getFace(builtin_italic)).setVariations(
+            builtin_variations[@backingInt(Style.italic)],
+            load_options.faceOptions(),
+        );
+    }
     try (try c.getFace(try c.add(
         self.alloc,
         try .init(
@@ -313,7 +330,7 @@ fn collection(
             .size_adjustment = font.default_fallback_adjustment,
         },
     ))).setVariations(
-        &.{.{ .id = .init("wght"), .value = 700 }},
+        if (builtin_variations[@backingInt(Style.bold_italic)].len > 0) builtin_variations[@backingInt(Style.bold_italic)] else bold_default,
         load_options.faceOptions(),
     );
 
@@ -461,7 +478,7 @@ fn discover(self: *SharedGridSet) !?*Discover {
     // If we initialized, use it
     if (self.font_discover) |*v| return v;
 
-    self.font_discover = .init(self.font_lib);
+    self.font_discover = try Discover.init(self.font_lib);
     return &self.font_discover.?;
 }
 
@@ -568,9 +585,13 @@ pub const Key = struct {
 
     /// These are the offsets into the descriptors array for
     /// each style. For example, bold is from
-    /// offsets[@intFromEnum(.bold) - 1] to
-    /// offsets[@intFromEnum(.bold)].
+    /// offsets[@backingInt(.bold) - 1] to
+    /// offsets[@backingInt(.bold)].
     style_offsets: StyleOffsets = @splat(0),
+
+    /// ROOTSHELL: font-variation values for the built-in faces, by style.
+    /// Set only when no font-family is configured.
+    builtin_variations: [style_offsets_len][]const font.face.Variation = @splat(&.{}),
 
     /// The codepoint map configuration.
     codepoint_map: CodepointMap = .{},
@@ -593,10 +614,10 @@ pub const Key = struct {
     comptime {
         // We assume this throughout this structure. If this changes
         // we may need to change this structure.
-        assert(@intFromEnum(Style.regular) == 0);
-        assert(@intFromEnum(Style.bold) == 1);
-        assert(@intFromEnum(Style.italic) == 2);
-        assert(@intFromEnum(Style.bold_italic) == 3);
+        assert(@backingInt(Style.regular) == 0);
+        assert(@backingInt(Style.bold) == 1);
+        assert(@backingInt(Style.italic) == 2);
+        assert(@backingInt(Style.bold_italic) == 3);
     }
 
     pub fn init(
@@ -698,9 +719,18 @@ pub const Key = struct {
         const italic_offset = bold_offset + config.@"font-family-italic".list.items.len;
         const bold_italic_offset = italic_offset + config.@"font-family-bold-italic".list.items.len;
 
+        var builtin_variations: [style_offsets_len][]const font.face.Variation = @splat(&.{});
+        if (config.@"font-family".list.items.len == 0) builtin_variations = .{
+            try alloc.dupe(font.face.Variation, config.@"font-variation".list.items),
+            try alloc.dupe(font.face.Variation, config.@"font-variation-bold".list.items),
+            try alloc.dupe(font.face.Variation, config.@"font-variation-italic".list.items),
+            try alloc.dupe(font.face.Variation, config.@"font-variation-bold-italic".list.items),
+        };
+
         return .{
             .arena = arena,
             .descriptors = try descriptors.toOwnedSlice(alloc),
+            .builtin_variations = builtin_variations,
             .style_offsets = .{
                 regular_offset,
                 bold_offset,
@@ -727,7 +757,7 @@ pub const Key = struct {
         self: Key,
         style: Style,
     ) []const discovery.Descriptor {
-        const idx = @intFromEnum(style);
+        const idx = @backingInt(style);
         const start: usize = if (idx == 0) 0 else self.style_offsets[idx - 1];
         const end = self.style_offsets[idx];
         return self.descriptors[start..end];
@@ -741,12 +771,19 @@ pub const Key = struct {
         autoHash(hasher, self.font_size.ydpi);
         autoHash(hasher, self.descriptors.len);
         for (self.descriptors) |d| d.hash(hasher);
+        for (self.builtin_variations) |list| {
+            autoHash(hasher, list.len);
+            for (list) |v| {
+                autoHash(hasher, v.id);
+                autoHash(hasher, @as(i64, @intFromFloat(v.value)));
+            }
+        }
         self.codepoint_map.hash(hasher);
         autoHash(hasher, self.metric_modifiers.count());
         autoHash(hasher, self.freetype_load_flags);
         if (self.metric_modifiers.count() > 0) {
-            inline for (@typeInfo(Metrics.Key).@"enum".fields) |field| {
-                const key = @field(Metrics.Key, field.name);
+            inline for (@typeInfo(Metrics.Key).@"enum".field_names) |field| {
+                const key = @field(Metrics.Key, field);
                 if (self.metric_modifiers.get(key)) |value| {
                     autoHash(hasher, key);
                     value.hash(hasher);
@@ -817,6 +854,36 @@ test "Key different font DPI" {
     defer k2.deinit();
 
     try testing.expect(k.hashcode() != k2.hashcode());
+}
+
+test "Key built-in font variations" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    const arena = cfg._arena.?.allocator();
+
+    var base_cfg = try DerivedConfig.init(alloc, &cfg);
+    defer base_cfg.deinit();
+    var base = try Key.init(alloc, &base_cfg, .{ .points = 12 });
+    defer base.deinit();
+
+    // Without a font-family, variations reach the built-in faces and the key.
+    try cfg.@"font-variation".parseCLI(arena, "wght=500");
+    var weighted_cfg = try DerivedConfig.init(alloc, &cfg);
+    defer weighted_cfg.deinit();
+    var weighted = try Key.init(alloc, &weighted_cfg, .{ .points = 12 });
+    defer weighted.deinit();
+    try testing.expectEqual(@as(usize, 1), weighted.builtin_variations[@backingInt(Style.regular)].len);
+    try testing.expect(base.hashcode() != weighted.hashcode());
+
+    // With a font-family, they belong to its descriptors instead.
+    try cfg.@"font-family".parseCLI(arena, "Menlo");
+    var family_cfg = try DerivedConfig.init(alloc, &cfg);
+    defer family_cfg.deinit();
+    var family = try Key.init(alloc, &family_cfg, .{ .points = 12 });
+    defer family.deinit();
+    for (family.builtin_variations) |list| try testing.expectEqual(@as(usize, 0), list.len);
 }
 
 test SharedGridSet {

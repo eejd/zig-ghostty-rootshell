@@ -188,7 +188,12 @@ pub const Message = union(enum) {
     /// This preserves the SPSC invariant: the parent's IO thread remains
     /// the single consumer of its termio mailbox. The child never writes
     /// directly to the parent's mailbox.
-    tmux_write_command: WriteReq, // ROOTSHELL-TMUX (id=apprt-msg-write)
+    ///
+    /// `generation` names the tmux client whose windows the pane belongs to.
+    tmux_write_command: struct { // ROOTSHELL-TMUX (id=apprt-msg-write)
+        generation: u32,
+        req: WriteReq,
+    },
 
     /// The active pane changed in tmux (`%window-pane-changed`
     /// notification). The parent surface's stream handler constructs
@@ -222,6 +227,24 @@ pub const Message = union(enum) {
     tmux_session_info: TmuxSessionInfo, // ROOTSHELL-TMUX (id=apprt-msg-session-info)
     /// Renderer pushed a new frame, redraw this surface.
     redraw,
+
+    /// Free resources owned by a message that will not be handled.
+    /// The message is invalid after this call.
+    pub fn deinit(self: *const Message) void {
+        switch (self.*) {
+            .kitty_clipboard_read => |v| v.destroy(),
+            .kitty_clipboard_write => |v| v.destroy(),
+            .clipboard_write => |v| v.req.deinit(),
+            .pwd_change => |v| v.deinit(),
+            // ROOTSHELL: the fork's messages that own heap memory. A topology
+            // snapshot also holds pane refs.
+            .program_status => |v| v.destroy(),
+            .tmux_topology_changed => |v| v.deinit(),
+            .tmux_command_response => |v| v.deinit(),
+            .tmux_write_command => |v| v.req.deinit(),
+            else => {},
+        }
+    }
 
     pub const ReportTitleStyle = enum {
         csi_21_t,
@@ -410,17 +433,23 @@ pub const Message = union(enum) {
 ///
 /// ## Lifetime
 ///
-/// The `parent_mailbox` must remain valid for the lifetime of this
-/// writer. In practice, the parent surface outlives all child surfaces
-/// it creates.
+/// The writer holds the parent surface's ID, not a pointer to it, so a
+/// child that outlives its parent sends to nobody: the app thread drops
+/// and frees a message whose surface is gone.
 // ROOTSHELL-TMUX (id=apprt-relay-writer): MPSC relay of a child tmux pane's
 // writes to the parent surface mailbox. Kept here (not in surface_tmux.zig)
 // because it is tightly coupled to this file's Message/Mailbox types.
 pub const SurfaceRelayWriter = struct {
     const ControlWriter = terminal.tmux.ControlWriter;
 
-    parent_mailbox: Mailbox,
+    parent_id: u64,
+    app: App.Mailbox,
     alloc: Allocator,
+
+    /// The tmux client this pane was last shown for. Changed on the child's IO
+    /// thread by `tmux_adopt_client`, so input queued before that keeps the old
+    /// one. ROOTSHELL-TMUX (id=termio-msg-adopt-client)
+    client_generation: u32,
 
     pub fn controlWriter(self: *SurfaceRelayWriter) ControlWriter {
         return .{
@@ -442,10 +471,13 @@ pub const SurfaceRelayWriter = struct {
         // Push to the parent surface's mailbox. This goes through the
         // app mailbox (MPSC-safe). Use .forever since we don't hold
         // any mutex that could deadlock with the app thread.
-        _ = self.parent_mailbox.push(
-            .{ .tmux_write_command = req },
-            .{ .forever = {} },
-        );
+        _ = self.app.push(.{ .surface_message = .{
+            .surface_id = self.parent_id,
+            .message = .{ .tmux_write_command = .{
+                .generation = self.client_generation,
+                .req = req,
+            } },
+        } }, .{ .forever = {} });
     }
 };
 
@@ -462,10 +494,10 @@ pub const Mailbox = struct {
     ) App.Mailbox.Queue.Size {
         // Surface message sending is actually implemented on the app
         // thread, so we have to rewrap the message with our surface
-        // pointer and send it to the app thread.
+        // ID and send it to the app thread.
         return self.app.push(.{
             .surface_message = .{
-                .surface = self.surface,
+                .surface_id = self.surface.id,
                 .message = msg,
             },
         }, timeout);
@@ -591,4 +623,24 @@ test "copyUtf8Z preserves UTF-8 that fits" {
     Message.DesktopNotification.copyUtf8Z(dst.len, &dst, "abcЯ");
 
     try std.testing.expectEqualStrings("abcЯ", std.mem.sliceTo(&dst, 0));
+}
+
+test "Message deinit frees allocated write requests" {
+    const testing = std.testing;
+    const WriteReq = Message.WriteReq;
+
+    // Too long for the small variant, so these are allocated, and
+    // testing.allocator reports them if they leak.
+    const data: [WriteReq.Small.Max + 1]u8 = @splat('/');
+
+    const pwd: Message = .{
+        .pwd_change = try .init(testing.allocator, @as([]const u8, &data)),
+    };
+    pwd.deinit();
+
+    const clipboard: Message = .{ .clipboard_write = .{
+        .clipboard_type = .standard,
+        .req = try .init(testing.allocator, @as([]const u8, &data)),
+    } };
+    clipboard.deinit();
 }

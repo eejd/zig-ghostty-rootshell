@@ -29,6 +29,10 @@ inspector: ?*Inspector = null,
 /// a future exercise.
 preedit: ?Preedit = null,
 
+/// ROOTSHELL-PREDICT (id=state-prediction): typing prediction engine owned by
+/// the Surface, judged and drawn in updateFrame. Null until first enabled.
+prediction: ?*renderer.predict.Engine = null,
+
 /// Mouse state. This only contains state relevant to what renderers
 /// need about the mouse.
 mouse: Mouse = .{},
@@ -57,6 +61,20 @@ rubber_band_y_px: f64 = 0,
 /// is scrolled off the bottom. Zero on platforms without a reserved bottom
 /// strip (desktop, macOS), which keeps the overscan at its default of two rows.
 bottom_inset_px: u32 = 0,
+
+/// ROOTSHELL: runtime top inset in framebuffer pixels (e.g. a rounded display
+/// corner). While set, the renderer draws the scrollback rows above the
+/// viewport into the blank region above the first grid row.
+top_inset_px: u32 = 0,
+
+/// ROOTSHELL-COALESCE: the IO thread has woken the renderer for output and
+/// no frame update has picked it up yet. Lets the IO thread send one wake
+/// per frame update instead of one per read. Set by the IO thread, cleared
+/// by the render thread right before it reads the terminal.
+output_wake_pending: std.atomic.Value(bool) = .init(false),
+
+/// ROOTSHELL-PERF: wakes the IO thread did not send because of the above.
+output_wakes_suppressed: std.atomic.Value(u64) = .init(0),
 
 /// The number of threads currently waiting to acquire `mutex` via
 /// `lockDemand`. This is not protected by the mutex; it is read by
@@ -101,7 +119,7 @@ pub fn lockDemand(self: *State, io: std.Io) void {
 pub fn unlockDemand(self: *State, io: std.Io) void {
     self.mutex.unlock(io);
     _ = self.handoff_gen.fetchAdd(1, .monotonic);
-    io.futexWake(@TypeOf(self.handoff_gen), &self.handoff_gen, 1);
+    io.futexWake(u32, &self.handoff_gen.raw, 1);
 }
 
 /// Called by hot lock/unlock loops between critical sections, with
@@ -122,9 +140,9 @@ pub fn yieldToDemand(self: *State, io: std.Io) void {
     const gen = self.handoff_gen.load(.monotonic);
     if (self.demand.load(.monotonic) == 0) return;
     io.futexWaitTimeout(
-        @TypeOf(self.handoff_gen),
-        &self.handoff_gen,
-        .init(gen),
+        u32,
+        &self.handoff_gen.raw,
+        gen,
         .{ .duration = .{ .raw = .fromNanoseconds(handoff_timeout_ns), .clock = .awake } },
     ) catch {};
 }

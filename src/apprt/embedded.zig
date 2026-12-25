@@ -35,6 +35,7 @@ const TmuxDebugSnapshot = @import("../termio/stream_handler.zig").TmuxDebugSnaps
 // ROOTSHELL-TMUX (id=embedded-tmux-command-with-reply): heap payload type for
 // the app-issued query message.
 const TmuxQueryCommand = @import("../termio.zig").Message.TmuxQueryCommand;
+const TmuxWrite = @import("../termio.zig").Message.TmuxWrite; // ROOTSHELL-TMUX (id=termio-msg-tmux-write)
 
 const log = std.log.scoped(.embedded_window);
 
@@ -255,7 +256,7 @@ pub const App = struct {
     /// to run on every keypress.
     pub fn keyboardLayout(self: *App) input.KeyboardLayout {
         // We only support keyboard layout detection on macOS.
-        if (comptime builtin.os.tag != .macos) return .unknown;
+        if (comptime builtin.target.os.tag != .macos) return .unknown;
 
         // Lazily initialize the keymap.
         const keymap: *input.Keymap = keymap: {
@@ -382,7 +383,7 @@ pub const App = struct {
                     // error we just ignore it, since this only breaks a few minor things.
                     const alloc = self.core_app.alloc;
                     if (surface.rt_surface.title) |v| alloc.free(v);
-                    surface.rt_surface.title = alloc.dupeZ(u8, value.title) catch null;
+                    surface.rt_surface.title = alloc.dupeSentinel(u8, value.title, 0) catch null;
                 },
             },
 
@@ -489,6 +490,168 @@ pub const EnvVar = extern struct {
     value: [*:0]const u8,
 };
 
+/// Require an absolute path to a directory the child can enter. On POSIX,
+/// check search permission using effective credentials, as chdir does, without
+/// requiring read permission (#15517).
+fn validateWorkingDirectory(io: std.Io, path: [:0]const u8) !void {
+    if (!std.fs.path.isAbsolute(path)) return error.NotAbsolute;
+
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    if (stat.kind != .directory) return error.NotDir;
+
+    if (comptime builtin.os.tag == .windows) {
+        return std.Io.Dir.accessAbsolute(io, path, .{ .execute = true });
+    }
+
+    switch (searchPermission(path)) {
+        .SUCCESS => return,
+        .ACCES, .PERM => return error.AccessDenied,
+        else => |err| {
+            log.warn("faccessat failed for working directory dir={s} errno={t}", .{ path, err });
+            return error.Unexpected;
+        },
+    }
+}
+
+/// Check search permission on `path` using effective credentials, as
+/// chdir does, and return the errno. This only makes the syscall: it
+/// doesn't log, allocate, or use `std.Io`, so a test can call it in a
+/// forked child of the multithreaded test runner.
+fn searchPermission(path: [*:0]const u8) std.posix.E {
+    const posix = std.posix;
+    // Zig's Linux AT constants don't expose AT_EACCESS.
+    const eaccess = if (builtin.os.tag == .linux) 0x200 else posix.AT.EACCESS;
+    while (true) switch (posix.errno(std.c.faccessat(
+        posix.AT.FDCWD,
+        path,
+        posix.X_OK,
+        eaccess,
+    ))) {
+        .INTR => continue,
+        else => |err| return err,
+    };
+}
+
+test validateWorkingDirectory {
+    // Windows doesn't have POSIX permission bits.
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
+
+    // Search permission is all that's needed, with or without the
+    // other bits. This is the case from #15517.
+    for ([_]std.posix.mode_t{ 0o100, 0o300, 0o500, 0o700 }) |mode| {
+        try tmp.dir.createDir(io, "wd", .fromMode(mode));
+        {
+            // Recursive cleanup can't open the fixture without read permission.
+            errdefer tmp.dir.deleteDir(io, "wd") catch |err| {
+                log.warn("failed to remove working directory test fixture mode={o}: {}", .{ mode, err });
+            };
+            try tmp.dir.setFilePermissions(io, "wd", .fromMode(mode), .{});
+
+            const wd = try std.fs.path.joinZ(alloc, &.{ tmp_path, "wd" });
+            defer alloc.free(wd);
+            try validateWorkingDirectory(io, wd);
+        }
+        try tmp.dir.deleteDir(io, "wd");
+    }
+
+    // Without search permission chdir would fail. Root bypasses the
+    // permission check, so only check this as an ordinary user.
+    if (std.c.geteuid() != 0) {
+        try tmp.dir.createDir(io, "noexec", .fromMode(0o600));
+        try tmp.dir.setFilePermissions(io, "noexec", .fromMode(0o600), .{});
+
+        const wd = try std.fs.path.joinZ(alloc, &.{ tmp_path, "noexec" });
+        defer alloc.free(wd);
+        try testing.expectError(error.AccessDenied, validateWorkingDirectory(io, wd));
+        try tmp.dir.deleteDir(io, "noexec");
+    }
+
+    // A file isn't a directory.
+    {
+        const file = try tmp.dir.createFile(io, "file", .{});
+        file.close(io);
+        const wd = try std.fs.path.joinZ(alloc, &.{ tmp_path, "file" });
+        defer alloc.free(wd);
+        try testing.expectError(error.NotDir, validateWorkingDirectory(io, wd));
+    }
+
+    // Nor is a path that doesn't exist.
+    {
+        const wd = try std.fs.path.joinZ(alloc, &.{ tmp_path, "missing" });
+        defer alloc.free(wd);
+        try testing.expectError(error.FileNotFound, validateWorkingDirectory(io, wd));
+    }
+
+    try testing.expectError(error.NotAbsolute, validateWorkingDirectory(io, "."));
+}
+
+test "searchPermission uses effective credentials" {
+    switch (comptime builtin.os.tag) {
+        .macos, .linux => {},
+        else => return error.SkipZigTest,
+    }
+    if (std.c.geteuid() != 0) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
+
+    // Set the fixture's mode by name: on Linux the tmp dir handle is
+    // opened with O_PATH, which can't be used to change its mode.
+    try tmp.dir.createDir(io, "wd", .fromMode(0o700));
+    try tmp.dir.setFilePermissions(io, "wd", .fromMode(0o700), .{});
+    const path = try std.fs.path.joinZ(alloc, &.{ tmp_path, "wd" });
+    defer alloc.free(path);
+
+    const posix = std.posix;
+    const pid = std.c.fork();
+    switch (posix.errno(pid)) {
+        .SUCCESS => {},
+        else => |err| return posix.unexpectedErrno(err),
+    }
+    if (pid == 0) {
+        // Only the child changes IDs. Verify that its real UID can't search the fixture.
+        //
+        // The test runner is multithreaded, and the child is a copy of
+        // just this thread, so a lock another thread held at the fork
+        // stays held forever. Use only raw syscalls here: no `std.Io`,
+        // logging, or allocation, all of which can take a lock.
+        if (std.c.setreuid(65534, 0) != 0) std.c._exit(1);
+        if (posix.errno(std.c.faccessat(posix.AT.FDCWD, path, posix.X_OK, 0)) != .ACCES) std.c._exit(2);
+        if (searchPermission(path) != .SUCCESS) std.c._exit(3);
+        std.c._exit(0);
+    }
+
+    var status: c_int = undefined;
+    while (true) switch (posix.errno(std.c.waitpid(pid, &status, 0))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => |err| return posix.unexpectedErrno(err),
+    };
+    const child_status: u32 = @bitCast(status);
+    try testing.expect(posix.W.IFEXITED(child_status));
+    switch (posix.W.EXITSTATUS(child_status)) {
+        0 => {},
+        1 => return error.SetRealUidFailed,
+        2 => return error.RealUidAccessNotDenied,
+        3 => return error.EffectiveUidSearchDenied,
+        else => unreachable,
+    }
+}
+
 pub const Surface = struct {
     app: *App,
     platform: Platform,
@@ -504,6 +667,10 @@ pub const Surface = struct {
     /// (viewer-owner) surface's mailbox. Owned by this surface, freed in
     /// deinit. Null for non-tmux surfaces.
     tmux_relay_writer: ?*apprt.surface.SurfaceRelayWriter = null, // ROOTSHELL-TMUX (id=embedded-relay-field)
+
+    /// For a gateway: the tmux client whose windows the app shows. App thread
+    /// only. ROOTSHELL-TMUX (id=embedded-tmux-adopt-client)
+    tmux_adopted_client: u32 = 0,
 
     /// The current title of the surface. The embedded apprt saves this so
     /// that getTitle works without the implementer needing to save it.
@@ -598,40 +765,15 @@ pub const Surface = struct {
         if (opts.working_directory) |c_wd| {
             const wd = std.mem.sliceTo(c_wd, 0);
             if (wd.len > 0) wd: {
-                var dir = std.Io.Dir.openDirAbsolute(global.io(), wd, .{}) catch |err| {
+                validateWorkingDirectory(global.io(), wd) catch |err| {
+                    if (err == error.Canceled) return err;
                     log.warn(
-                        "error opening requested working directory dir={s} err={}",
+                        "cannot use requested working directory dir={s} err={}",
                         .{ wd, err },
                     );
                     break :wd;
                 };
-                defer dir.close(global.io());
-
-                const stat = dir.stat(global.io()) catch |err| {
-                    log.warn(
-                        "failed to stat requested working directory dir={s} err={}",
-                        .{ wd, err },
-                    );
-                    break :wd;
-                };
-
-                if (stat.kind != .directory) {
-                    log.warn(
-                        "requested working directory is not a directory dir={s}",
-                        .{wd},
-                    );
-                    break :wd;
-                }
-
-                var wd_val: configpkg.WorkingDirectory = .{ .path = wd };
-                if (wd_val.finalize(config.arenaAlloc())) |_| {
-                    config.@"working-directory" = wd_val;
-                } else |err| {
-                    log.warn(
-                        "error finalizing working directory config dir={s} err={}",
-                        .{ wd_val.path, err },
-                    );
-                }
+                config.@"working-directory" = .{ .path = wd };
             }
         }
 
@@ -652,8 +794,8 @@ pub const Surface = struct {
                 const value = std.mem.sliceTo(env_var.value, 0);
                 try config.env.map.put(
                     alloc,
-                    try alloc.dupeZ(u8, key),
-                    try alloc.dupeZ(u8, value),
+                    try alloc.dupeSentinel(u8, key, 0),
+                    try alloc.dupeSentinel(u8, value, 0),
                 );
             }
         }
@@ -758,11 +900,10 @@ pub const Surface = struct {
         const relay = try alloc.create(apprt.surface.SurfaceRelayWriter);
         errdefer alloc.destroy(relay);
         relay.* = .{
-            .parent_mailbox = .{
-                .surface = &parent.core_surface,
-                .app = .{ .rt_app = app, .mailbox = &app.core_app.mailbox },
-            },
+            .parent_id = parent.core_surface.id,
+            .app = .{ .rt_app = app, .mailbox = &app.core_app.mailbox },
             .alloc = alloc,
+            .client_generation = parent.tmux_adopted_client,
         };
 
         // Initialize the core surface with a tmux backend.
@@ -961,7 +1102,7 @@ pub const Surface = struct {
 
         const result = self.app.opts.read_clipboard(
             self.userdata,
-            @intCast(@intFromEnum(clipboard_type)),
+            @intCast(@backingInt(clipboard_type)),
             state_ptr,
             mimes.ptr,
             mimes.len,
@@ -992,8 +1133,9 @@ pub const Surface = struct {
             error.UnauthorizedPaste => {
                 // Convert the would-be contents so the permission
                 // prompt can display exactly what would be written.
-                var stack = std.heap.stackFallback(1024, alloc);
-                const conv_alloc = stack.get();
+                var stack_buf: [1024]u8 = undefined;
+                var stack: std.heap.BufferFirstAllocator = .init(&stack_buf, alloc);
+                const conv_alloc = stack.allocator();
                 const contents = conv_alloc.alloc(
                     CAPI.ClipboardContent,
                     kitty.contents.len,
@@ -1044,8 +1186,9 @@ pub const Surface = struct {
 
         // Convert the C representations to the core types. Everything
         // remains borrowed from the caller for the duration of the call.
-        var stack = std.heap.stackFallback(1024, alloc);
-        const conv_alloc = stack.get();
+        var stack_buf: [1024]u8 = undefined;
+        var stack: std.heap.BufferFirstAllocator = .init(&stack_buf, alloc);
+        const conv_alloc = stack.allocator();
 
         const raw_contents: []const CAPI.ClipboardContent =
             if (complete.contents) |v| v[0..complete.contents_len] else &.{};
@@ -1151,7 +1294,7 @@ pub const Surface = struct {
 
         self.app.opts.write_clipboard(
             self.userdata,
-            @intCast(@intFromEnum(clipboard_type)),
+            @intCast(@backingInt(clipboard_type)),
             array.ptr,
             array.len,
             confirm,
@@ -1306,6 +1449,38 @@ pub const Surface = struct {
         };
     }
 
+    /// Paste explicit text into the surface as if it came from the
+    /// clipboard, regardless of the actual clipboard contents. Unlike
+    /// textCallback, this honors paste protection: unsafe text routes
+    /// through the confirm_read_clipboard callback before it is sent.
+    pub fn pasteText(self: *Surface, text: [:0]const u8) void {
+        if (text.len == 0) return;
+
+        // The request state must be heap allocated because it outlives
+        // this call if confirmation is required. completeClipboardRequest
+        // takes ownership of it in every path.
+        const alloc = self.app.core_app.alloc;
+        const state = alloc.create(apprt.ClipboardRequest) catch |err| {
+            log.err("error allocating paste request err={}", .{err});
+            return;
+        };
+        state.* = .{ .paste = .standard };
+
+        const contents = [_]CAPI.ClipboardContent{.{
+            .mime = "text/plain",
+            .data = text.ptr,
+            .len = text.len,
+        }};
+        self.completeClipboardRequest(&.{
+            .contents = &contents,
+            .contents_len = contents.len,
+            .available = null,
+            .available_len = 0,
+            .confirmed = false,
+            .remember = false,
+        }, state);
+    }
+
     pub fn focusCallback(self: *Surface, focused: bool) void {
         self.core_surface.focusCallback(focused) catch |err| {
             log.err("error in focus callback err={}", .{err});
@@ -1341,7 +1516,7 @@ pub const Surface = struct {
             if (!apprt.surface.shouldInheritWorkingDirectory(context, &self.app.config)) break :wd null;
             const cwd = self.core_surface.pwd(self.app.core_app.alloc) catch null orelse break :wd null;
             defer self.app.core_app.alloc.free(cwd);
-            break :wd self.app.core_app.alloc.dupeZ(u8, cwd) catch null;
+            break :wd self.app.core_app.alloc.dupeSentinel(u8, cwd, 0) catch null;
         };
 
         return .{
@@ -1387,6 +1562,12 @@ pub const Surface = struct {
     fn cursorPosToPixels(self: *const Surface, pos: apprt.CursorPos) !apprt.CursorPos {
         const scale = try self.getContentScale();
         return .{ .x = pos.x * scale.x, .y = pos.y * scale.y };
+    }
+
+    pub fn renderDeviceOptions(self: *const Surface) !renderer.Device.Options {
+        // The Metal renderer currently does not have any options
+        _ = self;
+        return .{};
     }
 };
 
@@ -1879,7 +2060,7 @@ pub const CAPI = struct {
     /// Tick the event loop. This should be called whenever the "wakeup"
     /// callback is invoked for the runtime.
     export fn ghostty_app_tick(v: *App) void {
-        v.core_app.tick(v) catch |err| {
+        v.core_app.tick() catch |err| {
             log.err("error app tick err={}", .{err});
         };
     }
@@ -2436,6 +2617,21 @@ pub const CAPI = struct {
         return surface.core_surface.renderer.displayLinkLastTickAgeMs();
     }
 
+    /// ROOTSHELL-PERF: copy this surface's renderer counters. Any thread.
+    export fn ghostty_surface_render_stats(
+        surface: *Surface,
+        out: *renderer.perf.Snapshot,
+    ) void {
+        out.* = surface.core_surface.renderer.perfSnapshot();
+        // Wakes are folded on both sides: here, never sent by the IO thread.
+        out.wakes_coalesced += surface.core_surface.renderer_state.output_wakes_suppressed.load(.monotonic);
+    }
+
+    /// ROOTSHELL-PERF: process-wide renderer debug switches (bench only).
+    export fn ghostty_render_debug_set_flags(flags: u32) void {
+        renderer.perf.setFlags(flags);
+    }
+
     /// Set a render-only signed rubber-band offset in pixels.
     export fn ghostty_surface_set_rubber_band_offset(
         surface: *Surface,
@@ -2470,6 +2666,124 @@ pub const CAPI = struct {
         };
     }
 
+    /// ROOTSHELL: reserve a top inset in framebuffer pixels (e.g. a rounded
+    /// display corner). The grid starts below it and the scrollback above the
+    /// viewport fills it. Pass 0 to clear.
+    export fn ghostty_surface_set_top_inset(
+        surface: *Surface,
+        px: f64,
+    ) void {
+        surface.core_surface.setTopInset(px) catch |err| {
+            log.err("error setting top inset err={}", .{err});
+        };
+    }
+
+    // ROOTSHELL-PREDICT BEGIN FROZEN-ABI (id=embedded-prediction)
+    // Typing prediction for remote sessions: typed text is drawn before the
+    // server echoes it and checked against the screen as output arrives
+    // (src/renderer/predict.zig). Display-only. Call all of them from the same
+    // serial queue that calls ghostty_surface_free. Keep the signatures
+    // stable. reapply: re-add these exports inside the CAPI struct.
+
+    /// Set the prediction mode: 0 off, 1 deadline (server receipt assumed
+    /// after the measured echo round trip), 2 acked (receipt reported via
+    /// ghostty_surface_prediction_ack and _echoed). Unknown values turn it off.
+    export fn ghostty_surface_set_prediction(surface: *Surface, mode: c_int) void {
+        const m = std.enums.fromInt(renderer.predict.Mode, mode) orelse .off;
+        surface.core_surface.setPredictionMode(m) catch |err| {
+            log.err("error setting prediction mode err={}", .{err});
+        };
+    }
+
+    /// Bytes the user typed that the app sent to the session itself (not
+    /// through ghostty_surface_key). Never paste or terminal replies.
+    export fn ghostty_surface_prediction_input(
+        surface: *Surface,
+        ptr: [*]const u8,
+        len: usize,
+    ) void {
+        surface.core_surface.predictionInput(ptr[0..len]);
+    }
+
+    /// The server has received all input sent at or before sent_before_ns
+    /// (CLOCK_UPTIME_RAW nanoseconds). rtt_ns is the receipt's round trip,
+    /// or 0; it seeds the estimate until an echo is measured.
+    export fn ghostty_surface_prediction_ack(
+        surface: *Surface,
+        sent_before_ns: u64,
+        rtt_ns: u64,
+    ) void {
+        surface.core_surface.predictionAck(sent_before_ns, rtt_ns);
+    }
+
+    /// The output that followed all input sent at or before sent_before_ns
+    /// has arrived, so what it was going to change has changed. Acked mode
+    /// needs this after every receipt: until then a key with no echo counts
+    /// as late, not refused.
+    export fn ghostty_surface_prediction_echoed(
+        surface: *Surface,
+        sent_before_ns: u64,
+    ) void {
+        surface.core_surface.predictionEchoed(sent_before_ns);
+    }
+
+    /// Call right before sending typed input (either path). Returns whether
+    /// to request a server receipt for its write; the next noted input is
+    /// judged by that decision. False on fast links, where timing judges.
+    export fn ghostty_surface_prediction_begin_input(surface: *Surface) bool {
+        return surface.core_surface.predictionBeginInput();
+    }
+
+    /// Show predictions once the echo round trip is above show_ms
+    /// milliseconds (60 by default; 0 restores the default). They hide again
+    /// at two thirds of it. Kept across mode changes.
+    export fn ghostty_surface_set_prediction_show_threshold(surface: *Surface, show_ms: u32) void {
+        surface.core_surface.setPredictionShowThreshold(show_ms) catch |err| {
+            log.err("error setting prediction show threshold err={}", .{err});
+        };
+    }
+
+    /// Whether predictions are underlined on very slow links and long
+    /// stalls (the default). Kept across mode changes.
+    export fn ghostty_surface_set_prediction_underline(surface: *Surface, enabled: bool) void {
+        surface.core_surface.setPredictionUnderline(enabled) catch |err| {
+            log.err("error setting prediction underline err={}", .{err});
+        };
+    }
+
+    /// Whether keys given to ghostty_surface_key are written to the pty
+    /// (the default). An embedder that delivers each key to the program some
+    /// other way turns this off: bindings, the viewport and selection, and
+    /// typing prediction still see the key, and nothing is written.
+    export fn ghostty_surface_set_key_output(surface: *Surface, enabled: bool) void {
+        surface.core_surface.key_output = enabled;
+    }
+
+    /// Whether the key last given to ghostty_surface_key was taken by a
+    /// binding or suppressed by surface state (read-only mode, VT Keyboard
+    /// Action Mode, or an exited process) and so did not go on to the program.
+    /// It reads no surface, so it holds after a close. Call on the same
+    /// thread, right after ghostty_surface_key.
+    export fn ghostty_last_key_taken_by_binding() bool {
+        return CoreSurface.last_key_taken_by_binding;
+    }
+
+    /// Whether keyboard/typed input to the running program is suppressed on
+    /// this surface (read-only mode, VT Keyboard Action Mode, or exited child).
+    export fn ghostty_surface_input_suppressed(surface: *Surface) bool {
+        return surface.core_surface.inputSuppressed();
+    }
+
+    /// Register the response-pipe receipt ring updated by the Pipe backend
+    /// before writing an encoded key that requested a prediction receipt.
+    export fn ghostty_surface_set_response_receipt_target(
+        surface: *Surface,
+        target: ?*CoreSurface.PredictionReceiptRing,
+    ) void {
+        surface.core_surface.setResponseReceiptTarget(target);
+    }
+    // ROOTSHELL-PREDICT END FROZEN-ABI (id=embedded-prediction)
+
     /// Begin a touch selection-handle drag anchored at the fixed (opposite)
     /// endpoint of the current selection. Subsequent ghostty_surface_mouse_pos
     /// calls extend the selection from that endpoint; a left-button release ends
@@ -2481,14 +2795,41 @@ pub const CAPI = struct {
         return surface.core_surface.beginSelectionHandleDrag(dragging_start);
     }
 
-    /// Report whether each endpoint of the current selection is within the
-    /// viewport, so a touch UI can show only the visible endpoint's handle.
-    export fn ghostty_surface_selection_viewport_visibility(
+    /// Clear the selection as a typed key does, for typed bytes the app sends
+    /// to the session itself.
+    export fn ghostty_surface_clear_selection_for_typing(surface: *Surface, is_escape: bool) void {
+        surface.core_surface.clearSelectionForTyping(is_escape);
+    }
+
+    // ghostty_selection_geometry_s
+    const SelectionGeometry = extern struct {
+        start_x: u32,
+        start_y: u32,
+        end_x: u32,
+        end_y: u32,
+        start_above: bool,
+        end_above: bool,
+    };
+
+    /// Where the current selection's ends sit, for a touch UI's handles. An end
+    /// above the viewport reports its first cell. Returns false if there is no
+    /// selection.
+    export fn ghostty_surface_selection_geometry(
         surface: *Surface,
-        start_visible: *bool,
-        end_visible: *bool,
+        result: *SelectionGeometry,
     ) bool {
-        return surface.core_surface.selectionViewportVisibility(start_visible, end_visible);
+        const geometry = surface.core_surface.selectionGeometry() orelse return false;
+        const start: terminal.point.Coordinate = geometry.start orelse .{};
+        const end: terminal.point.Coordinate = geometry.end orelse .{};
+        result.* = .{
+            .start_x = start.x,
+            .start_y = start.y,
+            .end_x = end.x,
+            .end_y = end.y,
+            .start_above = geometry.start == null,
+            .end_above = geometry.end == null,
+        };
+        return true;
     }
 
     /// Tell the surface that it needs to schedule a render
@@ -2516,6 +2857,15 @@ pub const CAPI = struct {
         };
     }
 
+    /// Unscaled distance from the surface's top left to its first cell, a top
+    /// inset included. A smooth scroll offset moves the rows drawn, not this.
+    export fn ghostty_surface_grid_origin(surface: *Surface, x: *f64, y: *f64) void {
+        const core_surface = &surface.core_surface;
+        const scale = surface.getContentScale() catch apprt.ContentScale{ .x = 1, .y = 1 };
+        x.* = @as(f64, @floatFromInt(core_surface.size.padding.left)) / scale.x;
+        y.* = @as(f64, @floatFromInt(core_surface.size.padding.top)) / scale.y;
+    }
+
     /// Returns the PID of the foreground process for the surface PTY.
     export fn ghostty_surface_foreground_pid(surface: *Surface) u64 {
         return surface.core_surface.getProcessInfo(.foreground_pid) orelse 0;
@@ -2525,7 +2875,7 @@ pub const CAPI = struct {
     /// freed by the caller via ghostty_string_free.
     export fn ghostty_surface_tty_name(surface: *Surface) String {
         const tty_name = surface.core_surface.getProcessInfo(.tty_name) orelse return .empty;
-        const copy = surface.app.core_app.alloc.dupeZ(u8, tty_name) catch |err| {
+        const copy = surface.app.core_app.alloc.dupeSentinel(u8, tty_name, 0) catch |err| {
             log.err("error allocating tty name err={}", .{err});
             return .empty;
         };
@@ -2587,9 +2937,9 @@ pub const CAPI = struct {
         // Mac Catalyst is included: it was `.ios` before Zig 0.16 gave it its
         // own OS tag, and rootshell sets `use_external_io` there too, so this
         // must keep returning the real fd for a pipe-backed surface.
-        if (comptime builtin.os.tag != .ios and
-            builtin.os.tag != .maccatalyst and
-            builtin.os.tag != .visionos) return -1;
+        if (comptime builtin.target.os.tag != .ios and
+            builtin.target.os.tag != .maccatalyst and
+            builtin.target.os.tag != .visionos) return -1;
 
         // Access the backend through the termio
         switch (surface.core_surface.io.backend) {
@@ -2606,9 +2956,9 @@ pub const CAPI = struct {
         // Mac Catalyst is included: it was `.ios` before Zig 0.16 gave it its
         // own OS tag, and rootshell sets `use_external_io` there too, so this
         // must keep returning the real fd for a pipe-backed surface.
-        if (comptime builtin.os.tag != .ios and
-            builtin.os.tag != .maccatalyst and
-            builtin.os.tag != .visionos) return -1;
+        if (comptime builtin.target.os.tag != .ios and
+            builtin.target.os.tag != .maccatalyst and
+            builtin.target.os.tag != .visionos) return -1;
 
         // Access the backend through the termio
         switch (surface.core_surface.io.backend) {
@@ -2692,6 +3042,9 @@ pub const CAPI = struct {
         /// window_id carries has_window_id). ROOTSHELL-TMUX (id=tmux-zoom)
         zoomed_pane_id: usize = 0,
         has_zoomed_pane_id: bool = false,
+        /// sync_begin: changes when another tmux client took over the gateway.
+        /// ROOTSHELL-TMUX (id=snapshot-client-generation)
+        client_generation: usize = 0,
     };
 
     export fn ghostty_tmux_reconcile_op_count(payload: *TmuxReconcilePayload) usize {
@@ -2705,7 +3058,10 @@ pub const CAPI = struct {
     ) bool {
         if (index >= payload.ops.len) return false;
         switch (payload.ops[index]) {
-            .sync_windows_begin => out.* = .{ .tag = .sync_begin },
+            .sync_windows_begin => out.* = .{
+                .tag = .sync_begin,
+                .client_generation = payload.client_generation,
+            },
             .sync_windows_end => out.* = .{ .tag = .sync_end },
             .ensure_window => |w| out.* = .{
                 .tag = .ensure_window,
@@ -2772,6 +3128,9 @@ pub const CAPI = struct {
         pane = 0,
         horizontal = 1,
         vertical = 2,
+        /// No tiled pane; every pane floats. Append-only. ROOTSHELL-TMUX
+        /// (id=tmux-floating-panes)
+        empty = 3,
     };
 
     /// C-flat view of a layout node. Sync with ghostty_tmux_layout_info_s.
@@ -2813,6 +3172,13 @@ pub const CAPI = struct {
                 .y = layout.y,
                 .child_count = ch.len,
             },
+            .empty => out.* = .{
+                .kind = .empty,
+                .width = layout.width,
+                .height = layout.height,
+                .x = layout.x,
+                .y = layout.y,
+            },
         }
     }
 
@@ -2821,11 +3187,61 @@ pub const CAPI = struct {
         index: usize,
     ) ?*const TmuxLayout {
         return switch (layout.content) {
-            .pane => null,
+            .pane, .empty => null,
             .horizontal, .vertical => |ch| if (index < ch.len) &ch[index] else null,
         };
     }
     // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-capi-reconcile)
+
+    // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=embedded-capi-floating): a window
+    // layout's floating panes (tmux 3.8+). Read from the root layout a
+    // set_layout op carries. Sync with ghostty_tmux_floating_pane_s.
+    const CTmuxFloatingPane = extern struct {
+        pane_id: usize = 0,
+        /// Content area in window cells; x/y may be negative.
+        x: isize = 0,
+        y: isize = 0,
+        width: usize = 0,
+        height: usize = 0,
+        /// 0 is the front.
+        z: usize = 0,
+        /// Still shown while the window is zoomed (`new-pane -A`).
+        above_zoom: bool = false,
+        /// Minimized by a client: hidden until shown again.
+        minimized: bool = false,
+    };
+
+    /// 2 when the layout came as tmux 3.8's JSON, which reports floating
+    /// panes (and the server takes the floating pane commands); 1 otherwise.
+    export fn ghostty_tmux_layout_format(layout: *const TmuxLayout) usize {
+        return layout.format;
+    }
+
+    export fn ghostty_tmux_layout_floating_count(layout: *const TmuxLayout) usize {
+        return layout.floating.len;
+    }
+
+    /// Floating panes are ordered back to front.
+    export fn ghostty_tmux_layout_floating(
+        layout: *const TmuxLayout,
+        index: usize,
+        out: *CTmuxFloatingPane,
+    ) bool {
+        if (index >= layout.floating.len) return false;
+        const f = layout.floating[index];
+        out.* = .{
+            .pane_id = f.pane,
+            .x = f.x,
+            .y = f.y,
+            .width = f.width,
+            .height = f.height,
+            .z = f.z,
+            .above_zoom = f.above_zoom,
+            .minimized = f.minimized,
+        };
+        return true;
+    }
+    // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-capi-floating)
 
     /// Filter the mods if necessary. This handles settings such as
     /// `macos-option-as-alt`. The filtered mods should be used for
@@ -3051,6 +3467,50 @@ pub const CAPI = struct {
     }
     // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-reprobe)
 
+    // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=embedded-tmux-adopt-client)
+    // ghostty_surface_tmux_adopt_client tells the gateway, or a pane kept from an
+    // earlier client, that the app now shows the windows of the client a
+    // sync_begin named in `client_generation`. Everything sent through it from
+    // here on is meant for that client; the core drops what was meant for
+    // another. Call it for the gateway before creating that client's first pane:
+    // new panes inherit it. App thread only. Keep the signature stable.
+    export fn ghostty_surface_tmux_adopt_client(surface: *Surface, client_generation: usize) void {
+        const generation: u32 = @truncate(client_generation);
+        const relay = surface.tmux_relay_writer orelse {
+            surface.tmux_adopted_client = generation;
+            return;
+        };
+        surface.core_surface.io.queueMessage(.{ .tmux_adopt_client = .{
+            .target = &relay.client_generation,
+            .generation = generation,
+        } }, .unlocked);
+    }
+    // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-adopt-client)
+
+    // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=embedded-tmux-link-lost)
+    // ghostty_surface_tmux_link_lost tells a live gateway that its transport
+    // dropped and that a NEW `tmux -CC` client may follow on the next one. The
+    // projected panes stay; pane input is discarded and nothing is written until
+    // that client's `ESC P 1000 p` arrives, which rebuilds the gateway. Call it
+    // before dialing again. Not for transports whose tmux client survives (tssh).
+    // No-op without a viewer. Keep the signature stable.
+    export fn ghostty_surface_tmux_link_lost(surface: *Surface) void {
+        surface.core_surface.io.tmux_link_lost_pending.store(true, .release);
+        surface.core_surface.io.queueMessage(.{ .tmux_link_lost = {} }, .unlocked);
+    }
+    // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-link-lost)
+
+    // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=embedded-tmux-end-without-client)
+    // ghostty_surface_tmux_end_without_client ends control mode like
+    // ghostty_surface_tmux_force_exit, but only while the gateway still waits for
+    // a client after ghostty_surface_tmux_link_lost: tmux never started, so the
+    // connection leads to a shell. No-op if a client arrived in the meantime.
+    // Keep the signature stable.
+    export fn ghostty_surface_tmux_end_without_client(surface: *Surface) void {
+        surface.core_surface.io.queueMessage(.{ .tmux_end_without_client = {} }, .unlocked);
+    }
+    // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-end-without-client)
+
     // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=embedded-tmux-flush-deferred)
     // ghostty_surface_tmux_flush_deferred retries tmux pane work deferred by
     // bounded renderer-lock timeouts (spilled %output, deferred resizes,
@@ -3116,12 +3576,13 @@ pub const CAPI = struct {
         ptr: [*]const u8,
         len: usize,
     ) void {
-        const alloc = surface.app.core_app.alloc;
-        const copy = alloc.dupe(u8, ptr[0..len]) catch return;
-        surface.core_surface.io.queueMessage(.{ .tmux_pane_command = .{
-            .alloc = alloc,
-            .data = copy,
-        } }, .unlocked);
+        const write = TmuxWrite.create(
+            surface.app.core_app.alloc,
+            ptr[0..len],
+            surface.tmux_adopted_client,
+            false,
+        ) catch return;
+        surface.core_surface.io.queueMessage(.{ .tmux_pane_command = write }, .unlocked);
     }
     // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-command)
 
@@ -3156,6 +3617,7 @@ pub const CAPI = struct {
             .alloc = alloc,
             .data = copy,
             .tag = tag,
+            .generation = surface.tmux_adopted_client,
         };
         surface.core_surface.io.queueMessage(
             .{ .tmux_query_command = payload },
@@ -3188,14 +3650,29 @@ pub const CAPI = struct {
     }
     // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-debug-snapshot)
 
-    /// Set the preedit text for the surface. This is used for IME
-    /// composition. If the length is 0, then the preedit text is cleared.
-    export fn ghostty_surface_preedit(
+    /// Paste text into the terminal as if it came from the clipboard.
+    /// Unlike ghostty_surface_text, this applies paste protection, so
+    /// unsafe text (e.g. containing newlines) requests confirmation via
+    /// the confirm_read_clipboard callback. The text must be null
+    /// terminated and is copied as needed before this returns.
+    export fn ghostty_surface_paste_text(
         surface: *Surface,
-        ptr: [*]const u8,
+        ptr: [*:0]const u8,
         len: usize,
     ) void {
-        surface.preeditCallback(if (len == 0) null else ptr[0..len]);
+        surface.pasteText(ptr[0..len :0]);
+    }
+
+    /// Set the preedit text for the surface. This is used for IME
+    /// composition. If the pointer is null or the length is 0, then the
+    /// preedit text is cleared.
+    export fn ghostty_surface_preedit(
+        surface: *Surface,
+        ptr: ?[*]const u8,
+        len: usize,
+    ) void {
+        const text = ptr orelse return surface.preeditCallback(null);
+        surface.preeditCallback(if (len == 0) null else text[0..len]);
     }
 
     /// Returns true if the surface currently has mouse capturing
@@ -3268,129 +3745,7 @@ pub const CAPI = struct {
         surface: *Surface,
         out_len: *usize,
     ) ?[*]const u8 {
-        const core_surface = &surface.core_surface;
-        core_surface.renderer_state.mutex.lockUncancelable(global.io());
-        defer core_surface.renderer_state.mutex.unlock(global.io());
-
-        const t: *terminal.Terminal = uiTerminalLocked(core_surface);
-        const screen = t.screens.get(.primary) orelse return null;
-        _ = screen.pages.getBottomRight(.screen) orelse return null;
-
-        const tl_active = screen.pages.getTopLeft(.active);
-        const br_active = screen.pages.getBottomRight(.active) orelse return null;
-
-        // Adjust the scrollback/active boundary so it doesn't split a
-        // soft-wrapped line. If the last scrollback row has wrap=true,
-        // the first active row is a continuation. Walk the boundary
-        // forward (into the active area) until we find a row that is
-        // NOT a wrap continuation, keeping the full wrapped line in the
-        // scrollback pass to preserve unwrap continuity.
-        var adjusted_tl_active = tl_active;
-        var boundary_offset: usize = 0;
-        while (true) {
-            const above = adjusted_tl_active.up(1) orelse break;
-            if (!above.rowAndCell().row.wrap) break;
-            // Row above has wrap=true, so adjusted_tl_active is a
-            // continuation. Move it forward past this row.
-            adjusted_tl_active = adjusted_tl_active.down(1) orelse break;
-            boundary_offset += 1;
-        }
-
-        var aw: std.Io.Writer.Allocating = .init(global.alloc());
-
-        const fmt_opts: terminal.formatter.Options = .{
-            .emit = .vt,
-            .unwrap = true,
-            .trim = false,
-            .palette = &t.colors.palette.current,
-        };
-
-        // Phase 1: Dump scrollback (everything above the adjusted active
-        // boundary). We check if there's a row above the boundary; if so,
-        // scrollback exists and we dump it separately.
-        const has_scrollback = adjusted_tl_active.up(1) != null;
-        if (has_scrollback) {
-            const tl_screen = screen.pages.getTopLeft(.screen);
-            var br_scrollback = adjusted_tl_active.up(1).?;
-            br_scrollback.x = screen.pages.cols - 1;
-
-            var scrollback_fmt: terminal.formatter.ScreenFormatter = .init(screen, fmt_opts);
-            scrollback_fmt.content = .{
-                .selection = terminal.Selection.init(tl_screen, br_scrollback, false),
-            };
-            scrollback_fmt.format(&aw.writer) catch {
-                aw.deinit();
-                return null;
-            };
-
-            // Emit LF × rows to push scrollback content into the
-            // scrollback buffer. Unlike SU (which scrolls regardless of
-            // cursor position and can inject blank rows into history),
-            // LF first moves the cursor down through existing blank rows
-            // without scrolling, then only scrolls when it reaches the
-            // bottom margin — so only actual content enters scrollback.
-            for (0..screen.pages.rows) |_| {
-                aw.writer.writeByte('\n') catch {
-                    aw.deinit();
-                    return null;
-                };
-            }
-        }
-
-        // Phase 2: Emit active area on a clean viewport.
-        // Reset SGR, home the cursor, then clear from home before writing
-        // active content. The earlier scrollback replay may leave wider
-        // historical rows in the viewport; clearing here prevents shorter
-        // active rows (for example prompts) from drawing over stale cells.
-        aw.writer.writeAll("\x1b[0m\x1b[H\x1b[J") catch {
-            aw.deinit();
-            return null;
-        };
-
-        var active_fmt: terminal.formatter.ScreenFormatter = .init(screen, fmt_opts);
-        active_fmt.content = .{
-            .selection = terminal.Selection.init(adjusted_tl_active, br_active, false),
-        };
-        active_fmt.format(&aw.writer) catch {
-            aw.deinit();
-            return null;
-        };
-
-        // Erase from cursor to end of display (ED 0). This clears any
-        // remaining viewport rows below the active content, adapting
-        // correctly to any terminal size on restore.
-        // Reset SGR first so the erase uses default background color.
-        aw.writer.writeAll("\x1b[0m\x1b[J") catch {
-            aw.deinit();
-            return null;
-        };
-
-        // Position cursor within the active area. Adjust for any rows
-        // that were moved from the active area into the scrollback pass
-        // due to wrap continuation boundary adjustment.
-        const cursor = screen.cursor;
-        const cursor_y: usize = cursor.y;
-        const adjusted_y = if (cursor_y >= boundary_offset)
-            cursor_y - boundary_offset
-        else
-            0;
-        aw.writer.print("\x1b[{d};{d}H", .{ adjusted_y + 1, @as(usize, cursor.x) + 1 }) catch {
-            aw.deinit();
-            return null;
-        };
-
-        const text = aw.toOwnedSliceSentinel(0) catch {
-            aw.deinit();
-            return null;
-        };
-
-        if (text.len == 0) {
-            global.alloc().free(text);
-            return null;
-        }
-
-        out_len.* = text.len;
-        return text.ptr;
+        return dumpScreen(surface, out_len, terminal.restoration.writePrimaryScreen);
     }
 
     /// Dump the alternate screen active viewport as ANSI-styled text.
@@ -3402,65 +3757,334 @@ pub const CAPI = struct {
         surface: *Surface,
         out_len: *usize,
     ) ?[*]const u8 {
+        return dumpScreen(surface, out_len, terminal.restoration.writeAlternateScreen);
+    }
+
+    fn dumpScreen(
+        surface: *Surface,
+        out_len: *usize,
+        comptime write: fn (*const terminal.Terminal, *std.Io.Writer) std.Io.Writer.Error!bool,
+    ) ?[*]const u8 {
         const core_surface = &surface.core_surface;
         core_surface.renderer_state.mutex.lockUncancelable(global.io());
         defer core_surface.renderer_state.mutex.unlock(global.io());
 
-        const t: *terminal.Terminal = uiTerminalLocked(core_surface);
-        const screen = t.screens.get(.alternate) orelse return null;
-        const br_active = screen.pages.getBottomRight(.active) orelse return null;
-        const tl_active = screen.pages.getTopLeft(.active);
-
         var aw: std.Io.Writer.Allocating = .init(global.alloc());
-
-        const fmt_opts: terminal.formatter.Options = .{
-            .emit = .vt,
-            .unwrap = false,
-            .trim = false,
-            .palette = &t.colors.palette.current,
-        };
-
-        // Home cursor, then emit the active viewport.
-        aw.writer.writeAll("\x1b[H") catch {
+        const wrote = write(uiTerminalLocked(core_surface), &aw.writer) catch false;
+        if (!wrote or aw.written().len == 0) {
             aw.deinit();
             return null;
-        };
-
-        var active_fmt: terminal.formatter.ScreenFormatter = .init(screen, fmt_opts);
-        active_fmt.content = .{
-            .selection = terminal.Selection.init(tl_active, br_active, false),
-        };
-        active_fmt.format(&aw.writer) catch {
-            aw.deinit();
-            return null;
-        };
-
-        // Reset SGR and erase from cursor to end of display.
-        aw.writer.writeAll("\x1b[0m\x1b[J") catch {
-            aw.deinit();
-            return null;
-        };
-
-        // Position cursor.
-        const cursor = screen.cursor;
-        aw.writer.print("\x1b[{d};{d}H", .{ @as(usize, cursor.y) + 1, @as(usize, cursor.x) + 1 }) catch {
-            aw.deinit();
-            return null;
-        };
-
+        }
         const text = aw.toOwnedSliceSentinel(0) catch {
             aw.deinit();
             return null;
         };
-
-        if (text.len == 0) {
-            global.alloc().free(text);
-            return null;
-        }
-
         out_len.* = text.len;
         return text.ptr;
     }
+
+    // ROOTSHELL BEGIN FROZEN-ABI (id=embedded-restoration-snapshot)
+    // what:    the restoration snapshot and parse-progress C API the iOS app's
+    //          scrollback persistence uses instead of mirroring VT state or
+    //          sending queries through the output stream.
+    // reapply: re-add inside the CAPI struct; keep RestorationSnapshot
+    //          byte-for-byte in sync with ghostty_surface_restoration_s in
+    //          include/ghostty.h, and only append fields.
+    const RestorationSnapshot = extern struct {
+        ptr: ?[*]const u8 = null,
+        len: usize = 0,
+        primary_offset: usize = 0,
+        primary_len: usize = 0,
+        parsed_bytes: u64 = 0,
+        capture: u64 = 0,
+    };
+
+    /// Numbers the captures of all surfaces. Advanced with the surface's
+    /// lock held, so two captures of one surface compare in the order
+    /// their contents were read.
+    var restoration_captures: std.atomic.Value(u64) = .init(0);
+
+    /// Snapshot the displayed terminal as VT bytes that rebuild it in a fresh
+    /// surface: see terminal/restoration.zig. `primary_offset`/`primary_len`
+    /// locate the primary screen dump (the bytes
+    /// ghostty_surface_dump_primary_screen returns) inside `ptr`, and
+    /// `parsed_bytes` is the ghostty_surface_parsed_bytes value the snapshot
+    /// reflects. Everything is read under one lock, so the parts agree.
+    /// `capture` is greater than that of every earlier capture of this
+    /// surface, so an embedder that reads on one thread and stores on
+    /// another can tell which of two captures is the later one.
+    /// Returns false, leaving `out` zeroed, if the primary screen is empty or
+    /// the parser stopped inside a sequence or a UTF-8 character: the bytes
+    /// rebuild the terminal, not the parser, so the rest of that sequence
+    /// would be printed as text when the program's output resumes. Also
+    /// false for a tmux pane surface, whose parser lives in its gateway.
+    /// Free `ptr` with ghostty_surface_free_dump(ptr, len).
+    export fn ghostty_surface_restoration_snapshot(
+        surface: *Surface,
+        out: *RestorationSnapshot,
+    ) bool {
+        return captureRestoration(surface, out, .snapshot);
+    }
+
+    /// ghostty_surface_restoration_snapshot for an embedder that only stores
+    /// the primary screen dump: `ptr` holds that dump alone, with the same
+    /// `parsed_bytes` and `capture`. The alternate screen and the terminal
+    /// state are not serialized, and where the parser stopped doesn't
+    /// matter: nothing resumes into a terminal restored from a dump alone.
+    export fn ghostty_surface_scrollback_capture(
+        surface: *Surface,
+        out: *RestorationSnapshot,
+    ) bool {
+        return captureRestoration(surface, out, .scrollback);
+    }
+
+    fn captureRestoration(
+        surface: *Surface,
+        out: *RestorationSnapshot,
+        comptime what: enum { snapshot, scrollback },
+    ) bool {
+        out.* = .{};
+        const core_surface = &surface.core_surface;
+        core_surface.renderer_state.mutex.lockUncancelable(global.io());
+        defer core_surface.renderer_state.mutex.unlock(global.io());
+
+        if (what == .snapshot) {
+            const io = &core_surface.io;
+            // A tmux pane shows a terminal its gateway's viewer feeds
+            // through a parser of its own, which this surface can't
+            // inspect, and tmux rebuilds panes itself on reattach.
+            if (io.backend == .tmux) return false;
+            // While the tmux control channel is hooked the parser moves
+            // under tmux_mutex alone (renderer -> tmux is the legal order).
+            // It then sits inside the control DCS, so a gateway gives no
+            // snapshot for as long as control mode lasts.
+            io.tmux_mutex.lockUncancelable(global.io());
+            const ground = io.terminal_stream.ground();
+            io.tmux_mutex.unlock(global.io());
+            if (!ground) return false;
+        }
+
+        const t = uiTerminalLocked(core_surface);
+        var aw: std.Io.Writer.Allocating = .init(global.alloc());
+        const range: ?terminal.restoration.Range = switch (what) {
+            .snapshot => terminal.restoration.writeSnapshot(t, &aw) catch null,
+            .scrollback => range: {
+                const wrote = terminal.restoration.writePrimaryScreen(t, &aw.writer) catch false;
+                break :range if (wrote) .{ .offset = 0, .len = aw.written().len } else null;
+            },
+        };
+        const primary = range orelse {
+            aw.deinit();
+            return false;
+        };
+        const text = aw.toOwnedSliceSentinel(0) catch {
+            aw.deinit();
+            return false;
+        };
+        out.* = .{
+            .ptr = text.ptr,
+            .len = text.len,
+            .primary_offset = primary.offset,
+            .primary_len = primary.len,
+            .parsed_bytes = core_surface.io.output_parsed_bytes.load(.monotonic),
+            .capture = restoration_captures.fetchAdd(1, .monotonic) + 1,
+        };
+        return true;
+    }
+
+    /// How many bytes written to the surface's pty the terminal has parsed so
+    /// far. An embedder that writes the output itself (external IO) compares
+    /// this with its own count to learn that everything it wrote has taken
+    /// effect. Lock-free; callable from any thread.
+    export fn ghostty_surface_parsed_bytes(surface: *Surface) u64 {
+        return surface.core_surface.io.output_parsed_bytes.load(.monotonic);
+    }
+    // ROOTSHELL END FROZEN-ABI (id=embedded-restoration-snapshot)
+
+    // ROOTSHELL BEGIN FROZEN-ABI (id=embedded-snapshot-restore)
+    // Restore a terminal sent in upstream's binary snapshot format
+    // (terminal/snapshot) straight into a surface, as its bytes arrive. The
+    // embedder (rootshell, for a multiplexer server's panes) never frames the
+    // snapshot itself: it feeds what the transport delivers and is told when
+    // the screen can be shown and where the snapshot ends. reapply: this
+    // block, `Surface_snapshot.zig`, `terminal/snapshot_feed.zig` and the
+    // matching block in ghostty.h. See docs/tmux-control-mode-fork.md.
+    const SnapshotRestoreState = enum(c_int) {
+        more = 0,
+        ready = 1,
+        finished = 2,
+        failed = 3,
+    };
+
+    const SnapshotRestoreStatus = extern struct {
+        state: SnapshotRestoreState = .more,
+        cols: u16 = 0,
+        rows: u16 = 0,
+        history_rows_primary: u64 = 0,
+        history_rows_alternate: u64 = 0,
+        trailing: ?[*]const u8 = null,
+        trailing_len: usize = 0,
+    };
+
+    const SnapshotRestore = struct {
+        feeder: terminal.SnapshotFeeder,
+        cols: u16 = 0,
+        rows: u16 = 0,
+        history_rows_primary: u64 = 0,
+        history_rows_alternate: u64 = 0,
+
+        fn status(self: *const SnapshotRestore) SnapshotRestoreStatus {
+            var result: SnapshotRestoreStatus = .{
+                .cols = self.cols,
+                .rows = self.rows,
+                .history_rows_primary = self.history_rows_primary,
+                .history_rows_alternate = self.history_rows_alternate,
+            };
+            switch (self.feeder.phase) {
+                .prefix, .history, .discard, .skip => {},
+                .ready => result.state = .ready,
+                .failed => result.state = .failed,
+                .finished => {
+                    const trailing = self.feeder.trailing();
+                    result.state = .finished;
+                    result.trailing = trailing.ptr;
+                    result.trailing_len = trailing.len;
+                },
+            }
+            return result;
+        }
+    };
+
+    /// The largest unfinished input a snapshot may carry: the largest
+    /// built-in APC protocol buffer, as the snapshot decoder's own default.
+    const max_snapshot_continuation = 65 * 1024 * 1024;
+
+    /// Start restoring one snapshot. `surface` is the one it is meant for,
+    /// if there is one yet: the snapshot's images are decoded within that
+    /// surface's image storage limit, so the same ones are kept as if it had
+    /// received them itself. Trimming to the limit afterwards would not do:
+    /// an image too big for the budget is skipped while decoding, but evicts
+    /// the ones before it when the budget is applied later. Without a
+    /// surface the limit is a new terminal's. With one, call from its API
+    /// thread. Null only when out of memory. Free it with
+    /// ghostty_snapshot_restore_free.
+    export fn ghostty_snapshot_restore_new(surface: ?*Surface) ?*SnapshotRestore {
+        const image_limit: ?usize = if (surface) |s| limit: {
+            // The config is replaced under this mutex.
+            const state = &s.core_surface.renderer_state;
+            state.mutex.lockUncancelable(global.io());
+            defer state.mutex.unlock(global.io());
+            break :limit s.core_surface.io.config.image_storage_limit;
+        } else null;
+
+        const alloc = global.alloc();
+        const restore = alloc.create(SnapshotRestore) catch return null;
+        restore.* = .{ .feeder = .init(alloc, global.io(), .{
+            .max_continuation_bytes = max_snapshot_continuation,
+            .compress_history = true,
+            .kitty_image_storage_limit = image_limit,
+        }) };
+        return restore;
+    }
+
+    export fn ghostty_snapshot_restore_free(restore_: ?*SnapshotRestore) void {
+        const restore = restore_ orelse return;
+        restore.feeder.deinit();
+        global.alloc().destroy(restore);
+    }
+
+    /// Give the restore the next bytes of the stream, in pieces of any size,
+    /// and report where it stands:
+    ///
+    ///   * `more`: it needs more bytes.
+    ///   * `ready`: the screen is decoded (`cols`, `rows`). Show it with
+    ///     ghostty_surface_apply_snapshot or give up on it with
+    ///     ghostty_snapshot_restore_discard; until then bytes are only kept.
+    ///   * `finished`: the snapshot ended. `trailing` is what followed it in
+    ///     the bytes fed, which belongs to the transport; it is valid until
+    ///     the restore is fed again or freed.
+    ///   * `failed`: the bytes are not framed as a snapshot. The stream
+    ///     can't be read on from here.
+    ///
+    /// A snapshot that is framed right but can't be decoded, such as one in
+    /// a later format, is skipped: it finishes without ever being `ready`,
+    /// and the embedder shows the output that follows on a cleared screen.
+    /// Damage after `ready` keeps what was restored and skips the rest.
+    ///
+    /// `surface` is the one the snapshot was applied to: history and image
+    /// pixels go into it as they complete. Pass null before that and after a
+    /// discard. With a surface, call from its API thread. An empty feed is
+    /// fine and only lets buffered bytes through, such as right after the
+    /// apply.
+    export fn ghostty_snapshot_restore_feed(
+        restore: *SnapshotRestore,
+        surface: ?*Surface,
+        ptr: ?[*]const u8,
+        len: usize,
+        out: *SnapshotRestoreStatus,
+    ) void {
+        const feeder = &restore.feeder;
+        feed: {
+            if (len > 0) feeder.feed((ptr orelse break :feed)[0..len]) catch break :feed;
+            if (feeder.phase == .prefix) {
+                if (feeder.ready() catch break :feed) {
+                    const decoded = feeder.result().?;
+                    const t = &decoded.terminal.?;
+                    restore.cols = t.cols;
+                    restore.rows = t.rows;
+                    restore.history_rows_primary = decoded.history_rows.get(.primary) orelse 0;
+                    restore.history_rows_alternate = decoded.history_rows.get(.alternate) orelse 0;
+                }
+            }
+            if (surface) |s| {
+                CoreSurface.snapshot_restore.history(&s.core_surface, feeder) catch break :feed;
+            } else if (feeder.phase == .discard) {
+                while (feeder.step(null) catch break :feed) |_| {}
+            }
+            // A snapshot that didn't decode is stepped over by its framing.
+            _ = feeder.skip() catch break :feed;
+        }
+        out.* = restore.status();
+    }
+
+    /// Show the decoded screen in `surface`, replacing its terminal, and
+    /// bring its parser to where the sender's was. Returns 0 when applied.
+    /// Returns 1, changing nothing, when the surface's grid differs from the
+    /// snapshot's and `force` is false: resize the surface and call again, or
+    /// force it and lose the scrollback that only fits the snapshot's width.
+    /// Returns 2 when this surface can't take a snapshot at all. Call from
+    /// the surface's API thread, then feed again.
+    export fn ghostty_surface_apply_snapshot(
+        surface: *Surface,
+        restore: *SnapshotRestore,
+        force: bool,
+    ) CoreSurface.snapshot_restore.ApplyResult {
+        return CoreSurface.snapshot_restore.apply(&surface.core_surface, &restore.feeder, force);
+    }
+
+    /// Restore nothing: later feeds only find the end of the snapshot, so
+    /// the output after it can still be read.
+    export fn ghostty_snapshot_restore_discard(restore: *SnapshotRestore) void {
+        restore.feeder.discard();
+    }
+
+    /// The grid of the terminal the surface draws, without waiting: false
+    /// when the terminal is busy or has no size yet. For checking that a
+    /// resize the embedder asked for has been applied.
+    export fn ghostty_surface_terminal_grid(
+        surface: *Surface,
+        cols: *u16,
+        rows: *u16,
+    ) bool {
+        const core_surface = &surface.core_surface;
+        if (!core_surface.renderer_state.mutex.tryLock()) return false;
+        defer core_surface.renderer_state.mutex.unlock(global.io());
+        const t = core_surface.renderer_state.terminal;
+        cols.* = t.cols;
+        rows.* = t.rows;
+        return t.cols > 0 and t.rows > 0;
+    }
+    // ROOTSHELL END FROZEN-ABI (id=embedded-snapshot-restore)
 
     /// Returns true if the terminal's alternate screen is currently active
     /// (e.g., a TUI app like vim/helix is running). Used by the iOS app to
@@ -3934,21 +4558,3 @@ pub const CAPI = struct {
         }
     };
 };
-
-test "themed tmux pane rejects invalid initial color scheme" {
-    // The invalid enum returns before any of these non-null opaque inputs are
-    // dereferenced. A real viewer pane additionally clears pending_attach on
-    // this path so construction failure cannot retain it forever.
-    const result = CAPI.ghostty_surface_new_tmux_pane_with_theme(
-        undefined,
-        undefined,
-        0,
-        0,
-        null,
-        null,
-        undefined,
-        undefined,
-        -1,
-    );
-    try std.testing.expect(result == null);
-}

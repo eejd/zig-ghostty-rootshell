@@ -89,6 +89,12 @@ pub const MAX_TOTAL_PANES = 512;
 /// to leave a pane paused. ROOTSHELL-TMUX (id=pause-after-seconds)
 const PAUSE_AFTER_SECONDS = 200;
 
+/// Control client flags set with the first `refresh-client`. `new-layouts`
+/// asks tmux 3.8+ for JSON layouts, the only form that reports floating
+/// panes; older servers skip a flag they don't know. ROOTSHELL-TMUX
+/// (id=tmux-floating-panes)
+const CLIENT_FLAGS = std.fmt.comptimePrint("pause-after={d},new-layouts", .{PAUSE_AFTER_SECONDS});
+
 // ROOTSHELL-TMUX (id=viewer-pane-bounded-lock): renderer-lock budgets for
 // pane writes driven from the control channel. The channel must never block
 // indefinitely on a pane renderer; on timeout the work spills/re-queues.
@@ -361,6 +367,10 @@ pub const Viewer = struct {
     /// versions as necessary.
     tmux_version: []const u8,
 
+    /// Identifies the server process: pane ids mean nothing across a restart.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    server_id: []const u8 = "",
+
     /// Current control client size (columns and rows). Sent to tmux
     /// via `refresh-client -C` on startup so tmux knows our display
     /// dimensions. Updated externally via `setClientSize` when the
@@ -448,7 +458,7 @@ pub const Viewer = struct {
     /// thread is a use-after-free. We retire the pane here and free it in
     /// `reapRetiredPanes` once the child detaches (its `threadExit` clears
     /// `renderer_mutex`).
-    retired_panes: std.ArrayListUnmanaged(*Pane) = .empty,
+    retired_panes: std.ArrayList(*Pane) = .empty,
 
     /// Resolved display title per window id, fed by the `@*` title format
     /// subscription (see `title_subscription_name`): the active pane's title
@@ -462,6 +472,12 @@ pub const Viewer = struct {
     /// "nothing resolved yet; fall back to the window name".
     /// Freed on replace and on deinit.
     pane_titles: PaneTitlesMap = .empty,
+
+    /// Each window's minimized floating panes as the layout subscription
+    /// last reported them (`%2 %5 `), owned on `self.alloc` like
+    /// `pane_titles` and for the same reason: tmux re-sends only a change.
+    /// ROOTSHELL-TMUX (id=tmux-floating-panes)
+    minimized_panes: PaneTitlesMap = .empty,
 
     /// Last title emitted as a `.title` action per window id, owned on
     /// `self.alloc`. One OSC title frame reaches us twice (the pane-output
@@ -503,6 +519,36 @@ pub const Viewer = struct {
     /// ROOTSHELL-TMUX (id=viewer-active-first-recovery)
     reuse_resync_metadata: bool = false,
 
+    /// The transport dropped, so the client we were talking to is gone. Until a
+    /// new one announces itself nothing may be written, probes included: a login
+    /// shell could be reading. ROOTSHELL-TMUX (id=viewer-new-client)
+    awaiting_client: bool = false,
+
+    /// Pane input and app commands are dropped from the moment a client is lost
+    /// until the next one reported its windows. The server may have restarted
+    /// and reused our ids for other processes, and input sent before the probe
+    /// is answered would leave a sent-FIFO entry for its reply to consume.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    input_suspended: bool = false,
+
+    /// Times the new client's windows were asked for again.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    topology_retries: u8 = 0,
+
+    /// Kept panes need their colors reported again: a restarted server has no
+    /// report for them, and leaves OSC 10/11 queries unanswered.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    recolor_kept_panes: bool = false,
+
+    /// The user asked to detach. A resync drops the queued command, so the
+    /// marker sends it again, to whichever client is there by then.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    detach_requested: bool = false,
+
+    /// `%session-changed` arrived during the resync; the marker reports it.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    resync_session_changed: bool = false,
+
     /// Last client size whose tracked command tmux acknowledged. Comparing this
     /// with client_cols/client_rows lets a live reset preserve its short path
     /// while still re-sending a resize that resetCommandPipeline dropped or that
@@ -518,7 +564,7 @@ pub const Viewer = struct {
     /// batches (such as paired color reports) retain explicit provenance.
     /// Ordinary tracked work already in the queue runs before the next capture.
     /// ROOTSHELL-TMUX (id=viewer-active-first-recovery)
-    recovery_jobs: std.ArrayListUnmanaged(RecoveryJob) = .empty,
+    recovery_jobs: std.ArrayList(RecoveryJob) = .empty,
     recovery_queued: ?RecoveryQueued = null,
     recovery_priority_window: ?usize = null,
     recovery_started: ?std.Io.Timestamp = null,
@@ -800,10 +846,10 @@ pub const Viewer = struct {
                 try writer.writeAll(@tagName(@as(TagType, self)));
                 try writer.writeAll(" = ");
 
-                inline for (info.fields) |u_field| {
-                    if (self == @field(TagType, u_field.name)) {
-                        const value = @field(self, u_field.name);
-                        switch (u_field.type) {
+                inline for (info.field_names, info.field_types) |u_name, u_type| {
+                    if (self == @field(TagType, u_name)) {
+                        const value = @field(self, u_name);
+                        switch (u_type) {
                             []const u8 => try writer.print("\"{s}\"", .{std.mem.trim(u8, value, " \t\r\n")}),
                             else => try writer.print("{any}", .{value}),
                         }
@@ -837,6 +883,15 @@ pub const Viewer = struct {
         /// `#{window_zoomed_flag}` (list-windows) and the `Z` flag of
         /// `%layout-change`. ROOTSHELL-TMUX (id=tmux-zoom)
         zoomed: bool = false,
+        /// The pane shown fullscreen while zoomed, from the visible layout
+        /// (JSON layouts only; the active pane may instead be a floating pane
+        /// kept above the zoom). Null falls back to `active_pane_id`.
+        /// ROOTSHELL-TMUX (id=tmux-floating-panes)
+        zoomed_pane_id: ?usize = null,
+        /// What the last applied layout looked like (layout, visible layout,
+        /// zoom), so a layout subscription value already applied by
+        /// `%layout-change` is skipped. ROOTSHELL-TMUX (id=tmux-floating-panes)
+        layout_hash: u64 = 0,
         /// Window name from tmux (e.g., "bash", "vim"). Stored on the
         /// shared windows arena and valid until the next list-windows
         /// refresh. Empty slice if not yet known.
@@ -856,6 +911,9 @@ pub const Viewer = struct {
         /// OSC 7501; borrows the pane parser buffer. ROOTSHELL-TMUX
         /// (id=viewer-pane-program-status)
         program_status: osc.Command.ProgramStatus.Report,
+        /// The pane title changed in a flush that drew nothing.
+        /// ROOTSHELL (id=nonvisual-output)
+        retitled,
     };
 
     pub const Pane = struct {
@@ -865,6 +923,11 @@ pub const Viewer = struct {
 
         terminal: Terminal,
         stream: TerminalStream,
+
+        /// Cmd+K moved the primary grid's rows without moving them on the
+        /// server. Keep its live (and saved) cursor with those rows until
+        /// we replay the primary grid. Protected by the renderer mutex.
+        primary_locally_cleared: bool = false,
 
         /// Cell pixel size reported by the child surface's renderer (its font
         /// cell metrics), forwarded through `Tmux.updateViewerPaneCell` on every
@@ -1568,10 +1631,16 @@ pub const Viewer = struct {
         if (self.tmux_version.len > 0) {
             self.alloc.free(self.tmux_version);
         }
+        self.alloc.free(self.server_id);
         {
             var it = self.pane_titles.iterator();
             while (it.next()) |kv| self.alloc.free(kv.value_ptr.*);
             self.pane_titles.deinit(self.alloc);
+        }
+        {
+            var it = self.minimized_panes.iterator();
+            while (it.next()) |kv| self.alloc.free(kv.value_ptr.*);
+            self.minimized_panes.deinit(self.alloc);
         }
         self.clearEmittedTitles();
         self.last_emitted_titles.deinit(self.alloc);
@@ -1736,7 +1805,9 @@ pub const Viewer = struct {
             }
         }
 
-        if (self.state != .command_queue) return;
+        // Kept panes are reported once the new client listed its windows.
+        // ROOTSHELL-TMUX (id=viewer-new-client)
+        if (self.state != .command_queue or self.input_suspended) return;
         if (!self.supportsPaneColorReport()) return;
         const rfg = self.colors.foreground.get() orelse return;
         const rbg = self.reportedBackground() orelse return;
@@ -2024,9 +2095,34 @@ pub const Viewer = struct {
                 remaining,
             ) orelse continue;
             defer pane.unlockRenderer(m);
+            // ROOTSHELL (id=nonvisual-output): output that only set the
+            // title, pwd or progress drew nothing, so it skips the wake.
+            // `wakePane` clears the flag, so visual output applied by a path
+            // that did not wake still gets its frame here. A new title sends
+            // the content edge alone: the app refreshes pane titles from it.
+            const output_only = paneFlushIsOutputOnly(pane);
+            const title_before = titleFingerprint(pane.terminal.getTitle());
             self.flushPaneDeferred(actions, pane, kv.key_ptr.*);
             self.panePostApply(actions, pane, kv.key_ptr.*);
+            if (!output_only or pane.stream.handler.visual_output) {
+                wakePane(pane);
+            } else if (titleFingerprint(pane.terminal.getTitle()) != title_before) {
+                pane.postOscEvent(.retitled);
+            }
         }
+    }
+
+    /// True when this flush can only feed staged output through the pane
+    /// stream: no snapshot, no re-fetch, no resize, and the grid already has
+    /// the size tmux reported. ROOTSHELL (id=nonvisual-output)
+    fn paneFlushIsOutputOnly(pane: *const Pane) bool {
+        if (pane.pending_snapshot != null or pane.pending_dropped) return false;
+        if (pane.terminal.cols != pane.grid_size.cols or
+            pane.terminal.rows != pane.grid_size.rows) return false;
+        for (pane.staged.items) |op| {
+            if (op != .output) return false;
+        }
+        return true;
     }
 
     fn nextTmux(
@@ -2190,6 +2286,28 @@ pub const Viewer = struct {
         self.state = .resync;
     }
 
+    /// The tmux client on the other end is gone (`awaiting`) or a new one has
+    /// taken over the stream. Like `forceReset`, but from any live state, and
+    /// nothing the old client negotiated is reused: flags, size and
+    /// subscriptions belong to a client. The caller realigns the parser, and
+    /// sends the probe once there is a client to answer it.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    pub fn restartForNewClient(self: *Viewer, awaiting: bool) void {
+        if (self.state == .defunct) return;
+        self.resetCommandPipeline();
+        self.recovery_new_panes_incrementally = true;
+        self.reuse_resync_metadata = false;
+        self.last_applied_client_size = null;
+        self.flagAllPanesForReset();
+        self.reset_pending = false;
+        self.awaiting_client = awaiting;
+        self.input_suspended = true;
+        self.topology_retries = 0;
+        self.recolor_kept_panes = true;
+        self.resync_session_changed = false;
+        self.state = .resync;
+    }
+
     /// Record that a full reset is wanted even though we cannot start one right
     /// now (the viewer is mid-resync — e.g. a cheaper wedge `forceResync` is
     /// already in flight). The in-flight resync's marker handler (`nextResync`)
@@ -2345,6 +2463,25 @@ pub const Viewer = struct {
             .enter => unreachable,
             .exit, .broken => return self.defunct(),
 
+            // Left over from the client that is gone, a late probe reply
+            // included. ROOTSHELL-TMUX (id=viewer-new-client)
+            else => if (self.awaiting_client) return &.{},
+        }
+
+        switch (n) {
+            .enter, .exit, .broken => unreachable,
+
+            // A new client may be attached to another session than the last.
+            // ROOTSHELL-TMUX (id=viewer-new-client)
+            .session_changed => |info| {
+                self.session_id = info.id;
+                var win_arena = self.windows_arena.promote(self.alloc);
+                defer self.windows_arena = win_arena.state;
+                self.session_name = win_arena.allocator().dupe(u8, info.name) catch "";
+                self.resync_session_changed = true;
+                return &.{};
+            },
+
             // Command-output blocks: the only one we care about is the resume
             // probe's, identified by `resync_marker` in its content. Anything
             // else is a block buffered before the reattach — drop it. We must
@@ -2398,7 +2535,19 @@ pub const Viewer = struct {
                 _ = arena.reset(.free_all);
                 const reuse_metadata = self.reuse_resync_metadata;
                 self.reuse_resync_metadata = false;
-                return self.enterCommandQueue(arena.allocator(), if (reuse_metadata)
+                if (self.detach_requested) {
+                    const cmd = self.alloc.dupe(u8, "detach-client\n") catch return self.defunct();
+                    return self.enterCommandQueue(arena.allocator(), &.{.{ .user = cmd }}) catch {
+                        self.alloc.free(cmd);
+                        return self.defunct();
+                    };
+                }
+                // A new client stays sizeless like at startup, or windows would
+                // be captured at the global size before the app sends their own.
+                // ROOTSHELL-TMUX (id=viewer-new-client)
+                const rebuild = self.enterCommandQueue(arena.allocator(), if (self.input_suspended)
+                    &.{ .enable_pause, .tmux_version, .list_windows }
+                else if (reuse_metadata)
                     if (self.last_applied_client_size) |last|
                         if (last.cols == self.client_cols and last.rows == self.client_rows)
                             &.{.list_windows}
@@ -2424,6 +2573,13 @@ pub const Viewer = struct {
                     log.warn("resync: failed to queue rebuild, becoming defunct", .{});
                     return self.defunct();
                 };
+                if (!self.resync_session_changed) return rebuild;
+                self.resync_session_changed = false;
+                // Best effort, like the startup report: the rebuild must go out.
+                const actions = arena.allocator().alloc(Action, rebuild.len + 1) catch return rebuild;
+                actions[0] = .{ .session_info = .{ .id = self.session_id, .name = self.session_name } };
+                @memcpy(actions[1..], rebuild);
+                return actions;
             },
 
             // Any other notification (live %output, %window-*, %session-changed,
@@ -2554,6 +2710,21 @@ pub const Viewer = struct {
         // (session_changed).
         var command_consumed = !self.command_in_flight;
 
+        // Until the new client listed its windows, a change to them would be
+        // applied to the ones we kept, and pass for that list.
+        // ROOTSHELL-TMUX (id=viewer-new-client)
+        if (self.input_suspended) switch (n) {
+            .enter, .exit, .broken, .block_end, .block_err, .session_changed => {},
+            // tmux says this once and then stays quiet. Queued ahead of the
+            // capture that recovers what it discarded.
+            .pause => |info| {
+                self.queueCommands(&.{.{ .continue_pane = info.pane_id }}) catch
+                    log.warn("failed to queue continue_pane for pane={}", .{info.pane_id});
+                return actions.items;
+            },
+            else => return actions.items,
+        };
+
         switch (n) {
             .enter => unreachable,
             .exit,
@@ -2643,6 +2814,7 @@ pub const Viewer = struct {
                 &actions,
                 info.window_id,
                 info.layout,
+                info.visible_layout,
                 info.raw_flags,
             ) catch {
                 // Note: in the future, we can probably handle a failure
@@ -2840,6 +3012,14 @@ pub const Viewer = struct {
                         log.warn("failed to store pane title for window={}", .{info.window_id});
                     };
                     self.emitWindowTitle(&actions, info.window_id);
+                } else if (std.mem.eql(u8, info.name, control.layout_subscription_name)) {
+                    // ROOTSHELL-TMUX (id=tmux-floating-panes)
+                    // A failed rebuild can leave the windows pointing at
+                    // freed memory, as with `%layout-change`.
+                    self.subscribedLayoutChanged(&actions, info.window_id, info.value) catch |err| {
+                        log.warn("failed to apply subscribed layout window={} err={}, becoming defunct", .{ info.window_id, err });
+                        return self.defunct();
+                    };
                 }
             },
 
@@ -3033,6 +3213,7 @@ pub const Viewer = struct {
         actions: *std.ArrayList(Action),
         window_id: usize,
         layout_str: []const u8,
+        visible_str: []const u8,
         raw_flags: []const u8,
     ) !void {
         // Find the window this layout change is for.
@@ -3048,6 +3229,7 @@ pub const Viewer = struct {
         // refresh. The 'Z' flag means the active pane is shown fullscreen.
         // ROOTSHELL-TMUX (id=tmux-zoom)
         window.zoomed = std.mem.indexOfScalar(u8, raw_flags, 'Z') != null;
+        window.layout_hash = layoutHash(layout_str, visible_str, window.zoomed);
 
         // Validate the layout string before doing any destructive arena
         // work. The arena reset below invalidates all existing layout
@@ -3057,7 +3239,7 @@ pub const Viewer = struct {
         {
             var check_arena: ArenaAllocator = .init(self.alloc);
             defer check_arena.deinit();
-            const checked = Layout.parseWithChecksum(check_arena.allocator(), layout_str) catch {
+            const checked = Layout.parseServer(check_arena.allocator(), layout_str) catch {
                 log.info(
                     "failed to parse window layout id={} layout={s}",
                     .{ window_id, layout_str },
@@ -3133,8 +3315,9 @@ pub const Viewer = struct {
 
         // Parse the layout. Validation above confirmed the string is
         // well-formed, so only allocation failure is possible here.
-        const new_layout: Layout = try Layout.parseWithChecksum(win_alloc, layout_str);
+        const new_layout: Layout = try Layout.parseServer(win_alloc, layout_str);
         window.layout = new_layout;
+        try self.applyFloatState(win_alloc, window, visible_str);
 
         // Track the size tmux actually resolved. Without this, width/height are
         // only ever written by receivedListWindows, so after a foreign client
@@ -3142,8 +3325,12 @@ pub const Viewer = struct {
         // size. The app reads that as the window having GROWN and re-pushes its
         // own size, tmux clamps it again, and the resulting %layout-change
         // sustains the loop. ROOTSHELL-TMUX (id=layout-change-track-window-size)
-        window.width = new_layout.width;
-        window.height = new_layout.height;
+        // A lone floating pane's layout has no window size; keep the reported
+        // one. ROOTSHELL-TMUX (id=tmux-floating-panes)
+        if (new_layout.width > 0 and new_layout.height > 0) {
+            window.width = new_layout.width;
+            window.height = new_layout.height;
+        }
 
         // Re-clone unchanged windows' layouts from the temporary arena
         // onto the fresh shared arena. The tmp_arena data is still valid
@@ -3293,7 +3480,7 @@ pub const Viewer = struct {
     const CaptureTransaction = struct {
         id: usize,
         count: u3 = 0,
-        replies: [5]?[]u8 = .{null} ** 5,
+        replies: [5]?[]u8 = @splat(null),
 
         fn deinit(self: *CaptureTransaction, alloc: Allocator) void {
             for (self.replies) |reply| if (reply) |bytes| alloc.free(bytes);
@@ -3625,6 +3812,9 @@ pub const Viewer = struct {
                     log.warn("failed to restore tmux title subscription after selected-ready", .{});
                     return;
                 };
+                if (anyJsonLayout(self.windows.items)) self.queueRecoveryCommands(&.{.subscribe_layouts}) catch {
+                    log.warn("failed to restore tmux layout subscription after selected-ready", .{});
+                };
                 self.title_subscription_queued = true;
             }
         }
@@ -3727,9 +3917,9 @@ pub const Viewer = struct {
             // matching tmux's actual pane sizes. ROOTSHELL-TMUX
             // (id=tmux-zoom-grid-size)
             if (window.zoomed) .{
-                .pane_id = window.active_pane_id,
-                .width = window.layout.width,
-                .height = window.layout.height,
+                .pane_id = window.zoomed_pane_id orelse window.active_pane_id,
+                .width = window.width,
+                .height = window.height,
             } else null,
         );
 
@@ -3842,7 +4032,8 @@ pub const Viewer = struct {
                     self.recovery_jobs.append(self.alloc, .{
                         .window_id = window_id,
                         .pane_id = pane_id,
-                        .colors_before_capture = cold_reconstruction,
+                        .colors_before_capture = cold_reconstruction or
+                            (existed and self.recolor_kept_panes),
                     }) catch |err| {
                         // Same OOM degradation as the former eager queue: reuse
                         // the pre-discard grid rather than strand the pane.
@@ -4045,6 +4236,8 @@ pub const Viewer = struct {
         // This is the same tmux control client, so its acknowledged size remains
         // valid across a session switch just like its stored current dimensions.
         replacement.last_applied_client_size = self.last_applied_client_size;
+        replacement.input_suspended = self.input_suspended; // ROOTSHELL-TMUX (id=viewer-new-client)
+        replacement.detach_requested = self.detach_requested;
 
         // Our actions must start out empty so we don't mix arenas
         assert(actions.items.len == 0);
@@ -4081,6 +4274,7 @@ pub const Viewer = struct {
 
         // Transfer preserved version to replacement
         replacement.tmux_version = try replacement.alloc.dupe(u8, self.tmux_version);
+        replacement.server_id = try replacement.alloc.dupe(u8, self.server_id);
 
         // Save arena state back before swap
         replacement.action_arena = arena.state;
@@ -4178,6 +4372,12 @@ pub const Viewer = struct {
             }
             self.last_error = .control_error; // ROOTSHELL-TMUX (id=control-error-code)
             log.info("tmux command {s} returned %error", .{@tagName(command)});
+            if (self.input_suspended) switch (command) {
+                .list_windows => return self.retryNewClientTopology(),
+                // The detach that follows the last retry.
+                .user => if (self.detach_requested) return error.NoTopology,
+                else => {},
+            };
             // pane_state is the LAST command of the capture sequence and is what
             // un-gates live output (marks panes initialized). Even when it errors
             // we must still mark panes initialized — otherwise live %output for
@@ -4252,9 +4452,8 @@ pub const Viewer = struct {
                             PANE_LOCK_CAPTURE_BUDGET_NS,
                         )) |rm| {
                             defer pane.unlockRenderer(rm);
-                            const t: *Terminal = &pane.terminal;
-                            applyCapturedVisible(t, .primary, pane.captured_visible_primary) catch {};
-                            applyCapturedVisible(t, .alternate, pane.captured_visible_alternate) catch {};
+                            applyCapturedVisible(pane, .primary, pane.captured_visible_primary) catch {};
+                            applyCapturedVisible(pane, .alternate, pane.captured_visible_alternate) catch {};
                             applied = true;
                         }
                         self.freeStashedVisibles(pane);
@@ -4339,7 +4538,7 @@ pub const Viewer = struct {
                 .rows = cs.rows,
             },
 
-            .user, .enable_pause, .continue_pane, .pane_color_report, .subscribe_titles => {},
+            .user, .enable_pause, .continue_pane, .pane_color_report, .subscribe_titles, .subscribe_layouts => {},
 
             // Deliver the query's block content back to the app, correlated
             // by tag. ROOTSHELL-TMUX (id=viewer-user-query)
@@ -4435,11 +4634,14 @@ pub const Viewer = struct {
                 }
             },
 
-            .list_windows => try self.receivedListWindows(
-                arena_alloc,
-                actions,
-                content,
-            ),
+            .list_windows => {
+                // ROOTSHELL-TMUX (id=viewer-new-client)
+                if (self.input_suspended and !self.listsWindow(content))
+                    return self.retryNewClientTopology();
+                try self.receivedListWindows(arena_alloc, actions, content);
+                self.input_suspended = false;
+                self.recolor_kept_panes = false;
+            },
 
             .pane_history => |cap| try self.receivedPaneHistory(
                 cap.screen_key,
@@ -4473,24 +4675,52 @@ pub const Viewer = struct {
         const line = std.mem.trim(u8, content, " \t\r\n");
         if (line.len == 0) return;
 
-        const data = output.parseFormatStruct(
-            Format.tmux_version.Struct(),
-            line,
-            Format.tmux_version.delim,
-        ) catch {
-            log.info("failed to parse tmux version: {s}", .{line});
-            return;
-        };
+        var fields = std.mem.splitScalar(u8, line, Format.tmux_version.delim);
+        const version = fields.first();
+        const server_id = fields.rest();
+        if (!std.mem.eql(u8, server_id, self.server_id)) {
+            const new_id = try self.alloc.dupe(u8, server_id);
+            const restarted = self.server_id.len > 0;
+            self.alloc.free(self.server_id);
+            self.server_id = new_id;
+            // Input is held until list-windows, so none can be meant for what
+            // these panes used to show. ROOTSHELL-TMUX (id=viewer-new-client)
+            if (restarted and self.input_suspended) try self.forgetServer();
+        }
 
         // Dupe into a temp BEFORE freeing the old buffer: if the dupe fails
         // (OOM), `self.tmux_version` must keep pointing at valid memory, not a
         // freed buffer with len > 0 (which deinit and sessionChanged would then
         // double-free / read-after-free). ROOTSHELL-TMUX (id=viewer-version-dupe)
-        const dup = try self.alloc.dupe(u8, data.version);
+        const dup = try self.alloc.dupe(u8, version);
         if (self.tmux_version.len > 0) {
             self.alloc.free(self.tmux_version);
         }
         self.tmux_version = dup;
+    }
+
+    /// Drops what the last server's windows were called and what its panes
+    /// showed. The new client is sent all of it again.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    fn forgetServer(self: *Viewer) !void {
+        for ([_]*PaneTitlesMap{ &self.pane_titles, &self.minimized_panes }) |map| {
+            var values = map.valueIterator();
+            while (values.next()) |value| self.alloc.free(value.*);
+            map.clearRetainingCapacity();
+        }
+        var it = self.panes.iterator();
+        while (it.next()) |kv| {
+            const pane = kv.value_ptr.*;
+            const render_mutex = self.lockPaneBounded(
+                pane,
+                kv.key_ptr.*,
+                PANE_LOCK_CAPTURE_BUDGET_NS,
+            ) orelse continue;
+            defer pane.unlockRenderer(render_mutex);
+            try self.applyPaneHistory(pane, .alternate, "");
+            try self.applyPaneHistory(pane, .primary, "");
+            wakePane(pane);
+        }
     }
 
     fn supportsPaneColorReport(self: *const Viewer) bool {
@@ -4552,6 +4782,37 @@ pub const Viewer = struct {
             .pane_id = pane_id,
             .mode = mode,
         } });
+    }
+
+    /// Whether a list-windows reply holds at least one usable window. Checked
+    /// before the kept panes are replaced by what it says.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    fn listsWindow(self: *const Viewer, content: []const u8) bool {
+        var arena: ArenaAllocator = .init(self.alloc);
+        defer arena.deinit();
+        var it = std.mem.splitScalar(u8, content, '\n');
+        while (it.next()) |line_raw| {
+            const line = std.mem.trim(u8, line_raw, " \t\r");
+            if (line.len == 0) continue;
+            const data = output.parseFormatStruct(
+                Format.list_windows.Struct(),
+                line,
+                Format.list_windows.delim,
+            ) catch continue;
+            _ = Layout.parseServer(arena.allocator(), data.window_layout) catch continue;
+            return true;
+        }
+        return false;
+    }
+
+    /// Nothing works until the new client's windows are known, so ask again,
+    /// and detach rather than leave the panes dead. The client still answers;
+    /// just dropping the viewer would leave it writing into the shell.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    fn retryNewClientTopology(self: *Viewer) !void {
+        if (self.topology_retries >= 3) return self.requestDetach();
+        self.topology_retries += 1;
+        try self.queueCommands(&.{.list_windows});
     }
 
     fn receivedListWindows(
@@ -4618,7 +4879,7 @@ pub const Viewer = struct {
             };
 
             // Parse the layout onto the shared windows arena
-            const layout: Layout = Layout.parseWithChecksum(
+            const layout: Layout = Layout.parseServer(
                 win_alloc,
                 data.window_layout,
             ) catch {
@@ -4660,8 +4921,10 @@ pub const Viewer = struct {
                 .active_pane_id = data.pane_id,
                 .index = data.window_index,
                 .zoomed = data.window_zoomed_flag,
+                .layout_hash = layoutHash(data.window_layout, data.window_visible_layout, data.window_zoomed_flag),
                 .name = try win_alloc.dupe(u8, data.window_name),
             });
+            try self.applyFloatState(win_alloc, &windows.items[windows.items.len - 1], data.window_visible_layout);
         }
 
         if (dropped_windows > 0) {
@@ -4710,6 +4973,7 @@ pub const Viewer = struct {
         // %subscription-changed. See title_subscription_name.
         if (!self.title_subscription_queued and self.recovery_jobs.items.len == 0) {
             try self.queueCommands(&.{.subscribe_titles});
+            if (anyJsonLayout(self.windows.items)) try self.queueCommands(&.{.subscribe_layouts});
             self.title_subscription_queued = true;
         }
 
@@ -4866,12 +5130,12 @@ pub const Viewer = struct {
             if (data.alternate_on) {
                 // normal-screen visible = the `-a` capture -> .primary;
                 // alt-screen app = the no-`-a` capture -> .alternate.
-                try applyCapturedVisible(t, .primary, pane.captured_visible_alternate);
-                try applyCapturedVisible(t, .alternate, pane.captured_visible_primary);
+                try applyCapturedVisible(pane, .primary, pane.captured_visible_alternate);
+                try applyCapturedVisible(pane, .alternate, pane.captured_visible_primary);
             } else {
                 // No alternate screen: the no-`-a` capture is the normal
                 // screen's visible -> .primary.
-                try applyCapturedVisible(t, .primary, pane.captured_visible_primary);
+                try applyCapturedVisible(pane, .primary, pane.captured_visible_primary);
             }
             self.freeStashedVisibles(pane);
         }
@@ -4905,6 +5169,7 @@ pub const Viewer = struct {
         // Set cursor position on the appropriate screen (tmux uses 0-based)
         if (t.screens.get(screen_key)) |screen| {
             cursor: {
+                if (screen_key == .primary and pane.primary_locally_cleared) break :cursor;
                 const cursor_x = std.math.cast(
                     size.CellCountInt,
                     data.cursor_x,
@@ -4949,6 +5214,7 @@ pub const Viewer = struct {
         {
             const saved_screen_key: ScreenSet.Key = if (data.alternate_on) .primary else .alternate;
             if (t.screens.get(saved_screen_key)) |saved_screen| cursor: {
+                if (saved_screen_key == .primary and pane.primary_locally_cleared) break :cursor;
                 const alt_x = std.math.cast(
                     size.CellCountInt,
                     data.alternate_saved_x,
@@ -5208,6 +5474,7 @@ pub const Viewer = struct {
         // which the replay below would otherwise push into scrollback as
         // duplicated lines. Clearing is a no-op for the normal flow (fresh
         // terminal). ROOTSHELL-TMUX (id=viewer-pane-bounded-lock)
+        if (screen_key == .primary) pane.primary_locally_cleared = false;
         t.eraseDisplay(.scrollback, false);
         t.eraseDisplay(.complete, false);
         t.setCursorPos(1, 1);
@@ -5292,12 +5559,14 @@ pub const Viewer = struct {
     /// before the visible application was deferred to `receivedPaneState` (so the
     /// correct final screen could be chosen from `alternate_on`).
     fn applyCapturedVisible(
-        t: *Terminal,
+        pane: *Pane,
         key: ScreenSet.Key,
         content: ?[]const u8,
     ) !void {
         const bytes = content orelse return;
+        const t = &pane.terminal;
         _ = try t.switchScreen(key);
+        if (key == .primary) pane.primary_locally_cleared = false;
         prepareCaptureReplay(t);
         t.eraseDisplay(.complete, false);
         t.setCursorPos(1, 1);
@@ -5359,7 +5628,10 @@ pub const Viewer = struct {
     /// Wake the child surface's renderer (if one is attached) so it redraws
     /// the pane after the viewer has written to its terminal. No-op when no
     /// child is attached (`wake_fn == null`). See `Pane.wake_fn`.
-    fn wakePane(pane: *const Pane) void {
+    fn wakePane(pane: *Pane) void {
+        // ROOTSHELL (id=nonvisual-output): this wake draws everything the
+        // pane stream has applied so far.
+        pane.stream.handler.visual_output = false;
         pane.wake();
     }
 
@@ -5704,8 +5976,8 @@ pub const Viewer = struct {
     }
 
     /// The single side-effect sequence that follows a pane apply: passthrough
-    /// replay, query replies, clipboard, wake. ROOTSHELL-TMUX
-    /// (id=viewer-output-batch)
+    /// replay, query replies, clipboard. The caller wakes the pane.
+    /// ROOTSHELL-TMUX (id=viewer-output-batch)
     fn panePostApply(
         self: *Viewer,
         actions: ?*std.ArrayList(Action),
@@ -5756,8 +6028,6 @@ pub const Viewer = struct {
         // -CC client). With no sink they stay buffered for the next flush that
         // has one, never dropped. ROOTSHELL-TMUX (id=viewer-clipboard)
         if (actions) |a| self.flushPaneClipboard(a, pane);
-
-        wakePane(pane);
     }
 
     /// `write_pty` effect installed on each pane's live stream: buffer one
@@ -6079,7 +6349,24 @@ pub const Viewer = struct {
         layout: Layout,
         zoom: ?ZoomOverride,
     ) !void {
+        // Floating panes are sized like a leaf of their own. ROOTSHELL-TMUX
+        // (id=tmux-floating-panes)
+        for (layout.floating) |f| try initLayout(
+            io,
+            gpa_alloc,
+            colors,
+            default_cursor_style,
+            default_cursor_blink,
+            report_background,
+            panes_old,
+            panes_new,
+            .{ .width = f.width, .height = f.height, .x = 0, .y = 0, .content = .{ .pane = f.pane } },
+            zoom,
+        );
+
         switch (layout.content) {
+            .empty => {},
+
             // Nested layouts, continue going.
             .horizontal, .vertical => |layouts| {
                 for (layouts) |l| {
@@ -6275,11 +6562,24 @@ pub const Viewer = struct {
         const action: Action = .{ .command = builder.writer.buffered() };
 
         // Add our commands
-        try self.command_queue.ensureUnusedCapacity(self.alloc, commands.len);
-        try self.command_owners.ensureUnusedCapacity(self.alloc, commands.len);
+        const queued = self.command_queue.len();
+        try self.command_queue.ensureUnusedCapacity(self.alloc, commands.len + 1);
+        try self.command_owners.ensureUnusedCapacity(self.alloc, commands.len + 1);
         for (commands) |cmd| {
             self.command_queue.appendAssumeCapacity(cmd);
             self.command_owners.appendAssumeCapacity(.ordinary);
+        }
+
+        // Whatever the app queued during a resync goes behind them: the head
+        // has to be the command being sent. ROOTSHELL-TMUX
+        // (id=viewer-new-client)
+        for (0..queued) |_| {
+            const cmd = self.command_queue.first().?.*;
+            const owner = self.command_owners.first().?.*;
+            self.command_queue.deleteOldest(1);
+            self.command_owners.deleteOldest(1);
+            self.command_queue.appendAssumeCapacity(cmd);
+            self.command_owners.appendAssumeCapacity(owner);
         }
 
         // Move into the command queue state
@@ -6414,6 +6714,13 @@ pub const Viewer = struct {
         try self.queueCommands(&.{.{ .user = copy }});
     }
 
+    /// Detach this client, now or once a resync has a client to tell.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    pub fn requestDetach(self: *Viewer) Allocator.Error!void {
+        self.detach_requested = true;
+        if (self.state != .resync) try self.queueUserCommand("detach-client\n");
+    }
+
     /// Queue an app-issued query command whose response is delivered back
     /// as a `command_response` action carrying `tag`. Same serialization
     /// rationale as `queueUserCommand`. A missing trailing newline is
@@ -6516,6 +6823,9 @@ pub const Viewer = struct {
             // ROOTSHELL-TMUX (id=viewer-drop-multipane-resize)
             return;
         }
+        // The window selected above is still recovered first.
+        // ROOTSHELL-TMUX (id=viewer-new-client)
+        if (self.input_suspended) return;
         try self.queueUserCommand(cmd);
     }
 
@@ -6603,29 +6913,139 @@ pub const Viewer = struct {
         };
     }
 
+    /// A layout subscription value: `<layout> <visible-layout> <raw-flags>
+    /// <minimized panes>`. Applied like `%layout-change` unless that already
+    /// delivered it; a change of minimized panes alone re-marks the floats.
+    /// ROOTSHELL-TMUX (id=tmux-floating-panes)
+    fn subscribedLayoutChanged(
+        self: *Viewer,
+        actions: *std.ArrayList(Action),
+        window_id: usize,
+        value: []const u8,
+    ) !void {
+        var it = std.mem.splitScalar(u8, value, ' ');
+        const layout = it.next() orelse return;
+        const visible = it.next() orelse return;
+        const flags = it.next() orelse "";
+        if (layout.len == 0 or visible.len == 0) return;
+        // Kept for a window list-windows has yet to report.
+        const minimized_changed = try self.setMinimizedPanes(window_id, it.rest());
+        const zoomed = std.mem.indexOfScalar(u8, flags, 'Z') != null;
+        const window: *Window = for (self.windows.items) |*w| {
+            if (w.id == window_id) break w;
+        } else return;
+        if (window.layout_hash != layoutHash(layout, visible, zoomed)) {
+            return self.layoutChanged(actions, window_id, layout, visible, flags);
+        }
+        if (!minimized_changed) return;
+        var win_arena = self.windows_arena.promote(self.alloc);
+        defer self.windows_arena = win_arena.state;
+        try self.applyFloatState(win_arena.allocator(), window, visible);
+        var arena = self.action_arena.promote(self.alloc);
+        defer self.action_arena = arena.state;
+        try actions.append(arena.allocator(), .{ .windows = self.windows.items });
+    }
+
+    /// Stores a window's minimized panes; false when unchanged.
+    fn setMinimizedPanes(self: *Viewer, window_id: usize, value: []const u8) Allocator.Error!bool {
+        if (self.minimized_panes.get(window_id)) |existing| {
+            if (std.mem.eql(u8, existing, value)) return false;
+        } else if (value.len == 0) return false;
+        const dup = try self.alloc.dupe(u8, value);
+        errdefer self.alloc.free(dup);
+        const gop = try self.minimized_panes.getOrPut(self.alloc, window_id);
+        if (gop.found_existing) self.alloc.free(gop.value_ptr.*);
+        gop.value_ptr.* = dup;
+        return true;
+    }
+
+    fn isMinimized(self: *const Viewer, window_id: usize, pane_id: usize) bool {
+        const list = self.minimized_panes.get(window_id) orelse return false;
+        var it = std.mem.tokenizeScalar(u8, list, ' ');
+        while (it.next()) |tok| {
+            if (tok.len < 2 or tok[0] != '%') continue;
+            const id = std.fmt.parseInt(usize, tok[1..], 10) catch continue;
+            if (id == pane_id) return true;
+        }
+        return false;
+    }
+
+    fn layoutHash(layout: []const u8, visible: []const u8, zoomed: bool) u64 {
+        var hasher: std.hash.Wyhash = .init(0);
+        hasher.update(layout);
+        hasher.update(" ");
+        hasher.update(visible);
+        hasher.update(if (zoomed) "Z" else "-");
+        return hasher.final();
+    }
+
+    /// Whether the server sends JSON layouts (tmux 3.8+), which floating
+    /// panes need and the layout subscription serves.
+    fn anyJsonLayout(windows: []const Window) bool {
+        for (windows) |w| if (w.layout.format == 2) return true;
+        return false;
+    }
+
+    /// Marks a JSON-layout window's floating panes: those minimized, and
+    /// while zoomed, those kept above the zoom (`new-pane -A`). The zoomed
+    /// pane comes from the visible layout too (its tiled root): the active
+    /// pane may be one of those floats. ROOTSHELL-TMUX (id=tmux-floating-panes)
+    fn applyFloatState(
+        self: *const Viewer,
+        win_alloc: Allocator,
+        window: *Window,
+        visible_str: []const u8,
+    ) Allocator.Error!void {
+        window.zoomed_pane_id = null;
+        if (window.layout.format != 2) return;
+        var arena: ArenaAllocator = .init(self.alloc);
+        defer arena.deinit();
+        const visible: ?Layout = if (window.zoomed)
+            Layout.parseServer(arena.allocator(), visible_str) catch null
+        else
+            null;
+        if (visible) |v| window.zoomed_pane_id = switch (v.content) {
+            .pane => |id| id,
+            else => null,
+        };
+        if (window.layout.floating.len == 0) return;
+        const floats = try win_alloc.dupe(Layout.Floating, window.layout.floating);
+        for (floats) |*f| {
+            f.above_zoom = false;
+            // Above the zoom it moves and resizes in a cell of its own, which
+            // tmux copies back on unzoom.
+            if (visible) |v| for (v.floating) |shown| {
+                if (shown.pane != f.pane) continue;
+                f.above_zoom = true;
+                f.x = shown.x;
+                f.y = shown.y;
+                f.width = shown.width;
+                f.height = shown.height;
+                f.z = shown.z;
+            };
+            f.minimized = self.isMinimized(window.id, f.pane);
+        }
+        if (visible != null) std.mem.sort(Layout.Floating, floats, {}, Layout.Floating.backToFront);
+        window.layout.floating = floats;
+    }
+
     /// Whether `pane_id` is the sole pane in its window (its window's layout
     /// root is a single leaf). Returns false when the pane's window is unknown
     /// — be conservative and forward the `resize-pane` rather than resizing the
     /// whole client.
     fn windowIsSinglePane(self: *const Viewer, pane_id: usize) bool {
-        for (self.windows.items) |w| {
-            if (layoutContainsPane(w.layout, pane_id)) {
-                return w.layout.content == .pane;
-            }
-        }
+        // The sole TILED pane fills the window even with panes floating
+        // over it; a floating pane never does. ROOTSHELL-TMUX
+        // (id=tmux-floating-panes)
+        for (self.windows.items) |w| switch (w.layout.content) {
+            .pane => |id| if (id == pane_id) return true,
+            else => {},
+        };
         return false;
     }
 
     fn layoutContainsPane(layout: Layout, pane_id: usize) bool {
-        return switch (layout.content) {
-            .pane => |id| id == pane_id,
-            .horizontal, .vertical => |children| {
-                for (children) |child| {
-                    if (layoutContainsPane(child, pane_id)) return true;
-                }
-                return false;
-            },
-        };
+        return layout.containsPane(pane_id);
     }
 
     /// Helper to return a single action. The input action may use the arena
@@ -6737,6 +7157,11 @@ const Command = union(enum) {
     /// `title_subscription_name`.
     subscribe_titles,
 
+    /// Subscribe to each window's layout, visible layout and flags. Only for
+    /// servers that send JSON layouts. See `layout_subscription_name`.
+    /// ROOTSHELL-TMUX (id=tmux-floating-panes)
+    subscribe_layouts,
+
     /// Query the current mode of a specific pane via display-message.
     /// Used to determine whether a pane is in copy-mode, view-mode, etc.
     pane_mode_query: usize,
@@ -6807,6 +7232,7 @@ const Command = union(enum) {
             .tmux_version,
             .enable_pause,
             .subscribe_titles,
+            .subscribe_layouts,
             .pane_mode_query,
             .client_size,
             .continue_pane,
@@ -6919,8 +7345,8 @@ const Command = union(enum) {
             // window's pre-detach size on attach. ROOTSHELL-TMUX
             // (id=viewer-startup-pause-only)
             .enable_pause => try writer.print(
-                "refresh-client -f pause-after={d}\n",
-                .{PAUSE_AFTER_SECONDS},
+                "refresh-client -f {s}\n",
+                .{CLIENT_FLAGS},
             ),
 
             // Subscribe to every window's display title. `@*` = all windows;
@@ -6962,6 +7388,12 @@ const Command = union(enum) {
                     "#{window_name}}'\n",
             ),
 
+            .subscribe_layouts => try writer.writeAll(
+                "refresh-client -B '" ++ control.layout_subscription_name ++
+                    ":@*:#{window_layout} #{window_visible_layout} #{window_raw_flags} " ++
+                    "#{P:#{?" ++ control.minimized_option ++ ",#{pane_id} ,}}'\n",
+            ),
+
             .pane_mode_query => |pane_id| try writer.print(
                 "display-message -p -t %{d} '{s}'\n",
                 .{ pane_id, comptime Format.pane_mode.comptimeFormat() },
@@ -6980,7 +7412,7 @@ const Command = union(enum) {
                     // not drain that handshake, so wait-exit leaves the gateway's
                     // `tmux -CC` stuck after an ESC detach (gateway never returns to
                     // its shell). ROOTSHELL-TMUX (id=client-flags)
-                    try writer.print(" -f pause-after={d}", .{PAUSE_AFTER_SECONDS});
+                    try writer.print(" -f {s}", .{CLIENT_FLAGS});
                 }
                 try writer.writeAll("\n");
             },
@@ -7097,13 +7529,14 @@ const Format = struct {
             .window_width,
             .window_height,
             .window_layout,
+            .window_visible_layout,
             .window_name,
         },
     };
 
     const tmux_version: Format = .{
         .delim = ' ',
-        .vars = &.{.version},
+        .vars = &.{ .version, .pid, .start_time },
     };
 
     const pane_mode: Format = .{
@@ -7203,6 +7636,10 @@ fn blockEnd(content: []const u8) control.Notification {
     return .{ .block_end = testBlock(content, 1) };
 }
 
+fn blockErr(content: []const u8) control.Notification {
+    return .{ .block_err = testBlock(content, 1) };
+}
+
 fn serverBlockEnd(content: []const u8) control.Notification {
     return .{ .block_end = testBlock(content, 0) };
 }
@@ -7267,7 +7704,7 @@ test "client_size with enable_pause formats pause-after flag" {
     defer builder.deinit();
     try cmd.formatCommand(&builder.writer);
     const result = builder.writer.buffered();
-    try testing.expectEqualStrings("refresh-client -C 80x24 -f pause-after=200\n", result);
+    try testing.expectEqualStrings("refresh-client -C 80x24 -f pause-after=200,new-layouts\n", result);
 }
 
 test "continue_pane command formats refresh-client -A" {
@@ -7531,7 +7968,7 @@ test "setClientSize queues command in command_queue state" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -7594,7 +8031,7 @@ test "takePendingCommand flushes an idle-queued resize and keeps FIFO order" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -7662,7 +8099,7 @@ fn driveStartupOneWindow(viewer: *Viewer) !void {
         .{ .input = .{ .tmux = blockEnd("") }, .contains_command = "display-message" },
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
-            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash") },
+            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") },
             .contains_tags = &.{ .windows, .command },
         },
     });
@@ -7689,8 +8126,8 @@ fn driveStartupTwoWindows(viewer: *Viewer) !void {
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 bash
-                \\$0 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 codex
+                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 b25d,80x24,0,0,0 bash
+                \\$0 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 b25e,80x24,0,0,1 codex
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -7725,6 +8162,58 @@ fn firstCommandAction(actions: []const Viewer.Action) ?[]const u8 {
         if (action == .command) return action.command;
     }
     return null;
+}
+
+test "pane_state keeps input beside an unmarked prompt after local clear" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    const pane = viewer.panes.get(0).?;
+    const t = &pane.terminal;
+    try viewer.receivedPaneState(
+        \\%0;0;0;1;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;;0;0;43;8,16
+    , null);
+    try testing.expectEqual(.primary, t.screens.active_key);
+    for (0..43) |_| try t.printString("old\n");
+    try t.printString("$ ");
+    try testing.expect(!t.cursorIsAtPrompt());
+    try testing.expectEqual(43, t.screens.active.cursor.y);
+
+    // The unmarked-prompt path in Termio.clearScreen.
+    t.eraseDisplay(.scrollback, false);
+    t.screens.active.eraseActive(t.screens.active.cursor.y - 1);
+    pane.primary_locally_cleared = true;
+    try testing.expectEqual(0, t.screens.active.cursor.y);
+
+    // Adding a pane refreshes all cursor positions, but only captures the new grid.
+    try viewer.receivedPaneState(
+        \\%0;2;43;1;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;;0;0;43;8,16
+    , null);
+    try testing.expectEqual(0, t.screens.active.cursor.y);
+    try t.printString("x");
+    const visible = try t.plainString(testing.allocator);
+    defer testing.allocator.free(visible);
+    try testing.expectEqualStrings("$ x", visible);
+
+    // A state-only reply while an alternate-screen app is running must
+    // update that app's cursor without overwriting the saved primary cursor.
+    pane.stream.nextSlice("\x1b[?1049h");
+    try viewer.receivedPaneState(
+        \\%0;4;8;1;;0;1;3;43;0;1;0;0;0;0;0;0;0;0;0;;0;0;43;8,16
+    , null);
+    try testing.expectEqual(8, t.screens.active.cursor.y);
+    pane.stream.nextSlice("\x1b[?1049l");
+    try testing.expectEqual(0, t.screens.active.cursor.y);
+    try testing.expectEqual(3, t.screens.active.cursor.x);
+
+    // The reported cursor is deliberately not at the end of the replay.
+    try viewer.receivedPaneVisible(.primary, 0, "first\nsecond");
+    try viewer.receivedPaneState(
+        \\%0;3;0;1;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;;0;0;43;8,16
+    , null);
+    try testing.expect(!pane.primary_locally_cleared);
+    try testing.expectEqual(0, t.screens.active.cursor.y);
+    try testing.expectEqual(3, t.screens.active.cursor.x);
 }
 
 test "pane_state leaves focus_event unchanged when pane_private_modes is empty" {
@@ -7812,7 +8301,7 @@ test "pane history retry cap survives capture-pending pane_state acquires" {
     _ = viewer.next(.{ .tmux = blockEnd("") });
     _ = viewer.next(.{ .tmux = blockEnd("3.5a") });
     var actions = viewer.next(.{ .tmux = blockEnd(
-        \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+        \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
     ) });
     var panes_it = viewer.panes.iterator();
     while (panes_it.next()) |kv| kv.value_ptr.*.clearPendingAttach();
@@ -7955,7 +8444,7 @@ test "window list survives a send-keys block landing before list-windows" {
     // survives.
     try testing.expectEqual(Viewer.BlockClass.untracked, viewer.classifyBlock());
     try testing.expectEqual(Viewer.BlockClass.tracked, viewer.classifyBlock());
-    const actions = viewer.next(.{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash") });
+    const actions = viewer.next(.{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") });
     var found_windows = false;
     for (actions) |a| {
         if (a == .windows) {
@@ -8107,7 +8596,7 @@ test "resync drops stale stream then rebuilds on probe marker" {
         .{ .input = .{ .tmux = blockEnd("") }, .contains_command = "display-message" },
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
-            .input = .{ .tmux = blockEnd("$7 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash") },
+            .input = .{ .tmux = blockEnd("$7 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") },
             .contains_tags = &.{ .windows, .command },
         },
     });
@@ -8138,8 +8627,8 @@ test "cold prioritized resume recovers the restored selected window first" {
     ));
     try testing.expect(viewer.recovery_new_panes_incrementally);
     actions = viewer.next(.{ .tmux = blockEnd(
-        \\$7 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 bash
-        \\$7 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 codex
+        \\$7 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 b25d,80x24,0,0,0 bash
+        \\$7 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 b25e,80x24,0,0,1 codex
     ) });
     // Cold reconstruction reports only the priority pane's colors first; it
     // must not enqueue color round trips for every background window ahead of
@@ -8318,7 +8807,7 @@ test "queueRelayedPaneCommand rewrites a single-pane resize to client_size" {
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -8551,7 +9040,7 @@ test "startup enables pause-after but sends NO client size" {
                 fn check(_: *Viewer, cmd: []const u8) anyerror!void {
                     // Pause-after only, no `-C`, no dimensions.
                     try testing.expectEqualStrings(
-                        "refresh-client -f pause-after=200\n",
+                        "refresh-client -f pause-after=200,new-layouts\n",
                         cmd,
                     );
                 }
@@ -8612,7 +9101,7 @@ test "message notification produces message action" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 bash
+                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 b25d,80x24,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -8715,7 +9204,7 @@ test "session changed resets state" {
         // Receive window layout with two panes (same format as "initial flow" test)
         .{
             .input = .{ .tmux = blockEnd(
-                \\$1 @0 1 0 0 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] bash
+                \\$1 @0 1 0 0 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -8760,7 +9249,7 @@ test "session changed resets state" {
         // Uses same pane IDs 0,1 - they should be re-created since old panes were cleared
         .{
             .input = .{ .tmux = blockEnd(
-                \\$2 @1 1 1 0 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] bash
+                \\$2 @1 1 1 0 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -8815,7 +9304,7 @@ test "initial flow" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] bash
+                \\$0 @0 1 0 0 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .contains_command = "capture-pane",
@@ -9078,7 +9567,7 @@ test "layout change" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -9156,7 +9645,7 @@ test "updateColors preserves child theme and refreshes unattached pane" {
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -9238,7 +9727,7 @@ test "layout change resizes existing pane without structural change" {
         // Initial window: single pane at 83x44
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -9314,7 +9803,7 @@ test "layout_change does not return command when queue not empty" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -9378,7 +9867,7 @@ test "layout_change returns command when queue was empty" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -9450,7 +9939,7 @@ test "window_add queues list_windows when queue empty" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -9516,7 +10005,7 @@ test "window_add queues list_windows when queue not empty" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -9575,7 +10064,7 @@ test "session_window_changed queues list_windows when queue empty" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -9640,7 +10129,7 @@ test "session_window_changed queues list_windows when queue not empty" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -9696,7 +10185,7 @@ test "window_close queues list_windows when queue empty" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -9762,7 +10251,7 @@ test "window_close queues list_windows when queue not empty" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -9819,7 +10308,7 @@ test "refreshWindowList coalesces duplicate list_windows" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -9912,7 +10401,7 @@ test "two pane flow with pane state" {
         // list-windows output with 2 panes in a vertical split
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 165 79 ca97,165x79,0,0[165x40,0,0,0,165x38,0,41,4] bash
+                \\$0 @0 1 0 0 %0 165 79 ca97,165x79,0,0[165x40,0,0,0,165x38,0,41,4] ca97,165x79,0,0[165x40,0,0,0,165x38,0,41,4] bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -10133,8 +10622,8 @@ test "layout change preserves other windows on shared arena" {
         // Two windows: @0 with pane 0, @1 with pane 1
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 bash
-                \\$0 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 vim
+                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 b25d,80x24,0,0,0 bash
+                \\$0 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 b25e,80x24,0,0,1 vim
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -10264,7 +10753,7 @@ test "window_pane_changed produces focus action" {
         // Receive initial window layout with two panes
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] bash
+                \\$0 @0 1 0 0 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -10344,7 +10833,7 @@ test "window_pane_changed for untracked pane refreshes window list" {
         // Receive initial window layout with one pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -10409,7 +10898,7 @@ test "forceResync drops buffered pane responses" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -10469,7 +10958,7 @@ test "forceReset recaptures every pane on the resync rebuild" {
     // command is queued, and titles remain deferred until this window is ready.
     try testViewer(&viewer, &.{
         .{
-            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash") },
+            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") },
             .contains_command = "capture-pane",
             .check = (struct {
                 fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
@@ -10512,7 +11001,7 @@ test "live reset resends a client size newer than the last acknowledgement" {
 
     var actions = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $0") });
     try testing.expectEqualStrings(
-        "refresh-client -C 132x43 -f pause-after=200\n",
+        "refresh-client -C 132x43 -f pause-after=200,new-layouts\n",
         firstCommandAction(actions).?,
     );
 
@@ -10956,8 +11445,8 @@ test "prioritized reset makes the selected window ready before background window
     try testing.expect(std.mem.indexOf(u8, firstCommandAction(marker_actions).?, "list-windows") != null);
 
     const topology =
-        \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 bash
-        \\$0 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 codex
+        \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 b25d,80x24,0,0,0 bash
+        \\$0 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 b25e,80x24,0,0,1 codex
     ;
     var actions = viewer.next(.{ .tmux = blockEnd(topology) });
     try testing.expect(std.mem.indexOf(u8, firstCommandAction(actions).?, "-t %1") != null);
@@ -11004,8 +11493,8 @@ test "select-window reprioritizes discard recovery at the next command boundary"
     viewer.forceResetPrioritized(1);
     _ = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $0") });
     const topology =
-        \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 bash
-        \\$0 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 codex
+        \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 b25d,80x24,0,0,0 bash
+        \\$0 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 b25e,80x24,0,0,1 codex
     ;
     var actions = viewer.next(.{ .tmux = blockEnd(topology) });
     try testing.expect(std.mem.indexOf(u8, firstCommandAction(actions).?, "-t %1") != null);
@@ -11021,6 +11510,171 @@ test "select-window reprioritizes discard recovery at the next command boundary"
     // second capture. There is still only one recovery command in the queue.
     actions = viewer.next(.{ .tmux = blockEnd("") });
     try testing.expect(std.mem.indexOf(u8, firstCommandAction(actions).?, "-t %0") != null);
+    try testing.expectEqual(@as(usize, 1), viewer.command_queue.len());
+}
+
+test "a new client renegotiates everything and recaptures panes" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    try acknowledgeClientSize(&viewer, 80, 24);
+
+    viewer.colors.foreground.default = .{ .r = 1, .g = 2, .b = 3 };
+    // The link drops, possibly more than once, then a new client starts.
+    viewer.restartForNewClient(true);
+    viewer.restartForNewClient(true);
+    try testing.expect(viewer.awaiting_client);
+    try testing.expect(viewer.panes.contains(0));
+    // A command queued meanwhile must not displace the handshake.
+    try viewer.queueUserCommand("select-pane -t %0\n");
+    viewer.restartForNewClient(false);
+    try testing.expect(!viewer.awaiting_client);
+    try testing.expect(viewer.command_queue.empty());
+    try viewer.queueUserCommand("select-pane -t %0\n");
+
+    // Its startup handshake is not the answer to our probe, and input would
+    // desync the FIFO until that arrives.
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = blockEnd("") }).len);
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = .{
+        .session_changed = .{ .id = 7, .name = "other" },
+    } }).len);
+    try testing.expect(viewer.input_suspended);
+
+    var actions = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $7") });
+    try testing.expectEqual(@as(usize, 7), actions[0].session_info.id);
+    try testing.expectEqualStrings("other", actions[0].session_info.name);
+    // No size: the app sends them all once the windows are known.
+    try testing.expectEqualStrings(
+        "refresh-client -f " ++ CLIENT_FLAGS ++ "\n",
+        firstCommandAction(actions).?,
+    );
+    // Ids may be reused by a restarted server: nothing until its topology is in.
+    try testing.expect(viewer.input_suspended);
+    const queued = viewer.command_queue.len();
+    try viewer.queueRelayedPaneCommand("kill-pane -t %0\n");
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = .{ .window_add = .{ .id = 5 } } }).len);
+    try testing.expectEqual(queued, viewer.command_queue.len());
+    actions = viewer.next(.{ .tmux = blockEnd("") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "display-message"));
+    actions = viewer.next(.{ .tmux = blockEnd("3.8a") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "list-windows"));
+    try testing.expect(!viewer.title_subscription_queued);
+    // A theme change must not report to panes that may be gone.
+    const listing = viewer.command_queue.len();
+    viewer.updateColors(.{ .r = 1, .g = 2, .b = 3 }, .{ .r = 4, .g = 5, .b = 6 }, null, null);
+    try testing.expectEqual(listing, viewer.command_queue.len());
+    // Neither an error nor an empty list is a topology: ask again, keep panes.
+    actions = viewer.next(.{ .tmux = blockErr("no such session") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "select-pane"));
+    actions = viewer.next(.{ .tmux = blockEnd("") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "list-windows"));
+    actions = viewer.next(.{ .tmux = blockEnd("garbage") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "list-windows"));
+    try testing.expect(viewer.input_suspended and viewer.panes.contains(0));
+    actions = viewer.next(.{ .tmux = blockEnd("$7 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") });
+    try testing.expect(!viewer.input_suspended);
+    // A restarted server has no colors for a pane id we already knew.
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "refresh-client -r"));
+    actions = viewer.next(.{ .tmux = blockEnd("") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "refresh-client -r"));
+    actions = viewer.next(.{ .tmux = blockEnd("") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "capture-pane"));
+    try testing.expect(viewer.panes.get(0).?.recovery_pending);
+}
+
+test "a restarted server's panes do not show the old contents" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    inline for (.{ .{ "3.8a 10 1000", true }, .{ "3.8a 11 2000", false } }) |case| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+        defer viewer.deinit();
+        try driveStartupOneWindow(&viewer);
+        viewer.server_id = try testing.allocator.dupe(u8, "10 1000");
+        const pane = viewer.panes.get(0).?;
+        try pane.terminal.printString("old program");
+        try viewer.setPaneTitle(0, "old title");
+        _ = try viewer.setMinimizedPanes(0, "%0 ");
+
+        viewer.restartForNewClient(false);
+        _ = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $0") });
+        _ = viewer.next(.{ .tmux = blockEnd("") });
+        _ = viewer.next(.{ .tmux = blockEnd(case[0]) });
+        try testing.expect(viewer.input_suspended);
+        const shown = try pane.terminal.plainString(testing.allocator);
+        defer testing.allocator.free(shown);
+        try testing.expectEqual(case[1], std.mem.indexOf(u8, shown, "old program") != null);
+        try testing.expectEqualStrings(if (case[1]) "old title" else "zsh", viewer.resolveWindowTitle(0, "zsh"));
+        try testing.expectEqual(case[1], viewer.isMinimized(0, 0));
+        try testing.expectEqualStrings("3.8a", viewer.tmux_version);
+        try testing.expectEqualStrings(case[0][5..], viewer.server_id);
+    }
+}
+
+test "a pane paused before the new client listed its windows continues" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    viewer.restartForNewClient(false);
+    _ = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $0") });
+    _ = viewer.next(.{ .tmux = blockEnd("") });
+    _ = viewer.next(.{ .tmux = blockEnd("3.8a") });
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = .{ .pause = .{ .pane_id = 0 } } }).len);
+    const actions = viewer.next(.{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") });
+    try testing.expectEqualStrings("refresh-client -A '%0:continue'\n", firstCommandAction(actions).?);
+    // The capture follows it.
+    try testing.expect(viewer.panes.get(0).?.recovery_pending);
+}
+
+test "a lost client's leftovers do not end the wait for the next one" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    const session_id = viewer.session_id;
+    viewer.restartForNewClient(true);
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = .{
+        .session_changed = .{ .id = 9, .name = "stale" },
+    } }).len);
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $9") }).len);
+    try testing.expect(viewer.isResyncing());
+    try testing.expect(viewer.awaiting_client and viewer.input_suspended);
+    try testing.expectEqual(session_id, viewer.session_id);
+}
+
+test "a new client that never lists a window ends control mode" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    viewer.restartForNewClient(false);
+    _ = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $0") });
+    _ = viewer.next(.{ .tmux = blockEnd("") });
+    _ = viewer.next(.{ .tmux = blockEnd("3.8a") });
+    for (0..3) |_| {
+        const actions = viewer.next(.{ .tmux = blockErr("no") });
+        try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "list-windows"));
+    }
+    const actions = viewer.next(.{ .tmux = blockErr("no") });
+    try testing.expectEqualStrings("detach-client\n", firstCommandAction(actions).?);
+    try testing.expect(viewer.input_suspended);
+    _ = viewer.next(.{ .tmux = blockErr("no") });
+    try testing.expectEqual(.defunct, viewer.state);
+}
+
+test "a detach requested during an outage reaches the next client" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    viewer.restartForNewClient(true);
+    try viewer.requestDetach();
+    try testing.expect(viewer.command_queue.empty());
+    viewer.restartForNewClient(true);
+    viewer.restartForNewClient(false);
+    const actions = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $0") });
+    try testing.expectEqualStrings("detach-client\n", firstCommandAction(actions).?);
+    // Exactly once, and nothing behind it.
     try testing.expectEqual(@as(usize, 1), viewer.command_queue.len());
 }
 
@@ -11045,7 +11699,7 @@ test "forceResync does NOT recapture a reused pane (wedge regression guard)" {
         .{ .input = .{ .tmux = blockEnd("") }, .contains_command = "display-message" },
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
-            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash") },
+            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") },
             .check = (struct {
                 fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
                     // No capture-pane queued: the pane is reused as-is.
@@ -11108,7 +11762,7 @@ test "reset requested during an in-flight resync upgrades the rebuild to recaptu
     // The upgraded live rebuild reuses metadata and recaptures the pane.
     try testViewer(&viewer, &.{
         .{
-            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash") },
+            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") },
             .contains_command = "capture-pane",
             .check = (struct {
                 fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
@@ -11142,7 +11796,7 @@ test "forceResync interrupting a reset's captures re-flags stranded panes" {
     try testing.expectEqual(.command_queue, viewer.state);
     try testViewer(&viewer, &.{
         .{
-            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash") },
+            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") },
             .contains_command = "capture-pane",
             .check = (struct {
                 fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
@@ -11169,7 +11823,7 @@ test "forceResync interrupting a reset's captures re-flags stranded panes" {
         .{ .input = .{ .tmux = blockEnd("") }, .contains_command = "display-message" },
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
-            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash") },
+            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") },
             .check = (struct {
                 fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
                     try testing.expect(!v.panes.get(0).?.reset_recapture);
@@ -11240,7 +11894,7 @@ test "forceResync interrupting a new pane's initial captures re-flags only that 
         .{ .input = .{ .tmux = blockEnd("") }, .contains_command = "display-message" },
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
-            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 e07b,83x44,0,0[83x22,0,0,0,83x21,0,23,2] bash") },
+            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 e07b,83x44,0,0[83x22,0,0,0,83x21,0,23,2] e07b,83x44,0,0[83x22,0,0,0,83x21,0,23,2] bash") },
             .check = (struct {
                 fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
                     var it = v.command_queue.iterator(.forward);
@@ -11289,7 +11943,7 @@ test "pane OSC 52 emits a pane_clipboard_write action" {
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -11341,7 +11995,7 @@ test "pane wrapped OSC 9 with 0x9C in body notifies once and prints nothing" {
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -11733,7 +12387,7 @@ test "output OSC title from active pane produces title action" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -11800,7 +12454,7 @@ test "output decode drops raw CR and skips CR injected mid-escape" {
         .{ .input = .{ .tmux = blockEnd("") }, .contains_command = "display-message" },
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
-            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash") },
+            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") },
             .contains_tags = &.{ .windows, .command },
         },
         .{ .input = .{ .tmux = blockEnd("") } },
@@ -11880,7 +12534,7 @@ test "window_renamed produces title action" {
         // Receive initial window layout with single pane
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -11955,7 +12609,7 @@ test "title dedupe: pane output and subscription emit one title per value" {
         .{ .input = .{ .tmux = blockEnd("") }, .contains_command = "display-message" },
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
-            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash") },
+            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") },
             .contains_tags = &.{ .windows, .command },
         },
         .{ .input = .{ .tmux = blockEnd("") } },
@@ -12049,7 +12703,7 @@ test "session_renamed produces session_title action" {
         // Receive initial window layout
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -12118,7 +12772,7 @@ test "list_windows stores window name" {
         // Receive list-windows with a named window
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 htop
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 htop
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -12157,7 +12811,7 @@ test "list_windows emits focus action for active window" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .focus },
             .check = (struct {
@@ -12203,8 +12857,8 @@ test "list_windows emits focus for active window in multi-window session" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 bash
-                \\$0 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 vim
+                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 b25d,80x24,0,0,0 bash
+                \\$0 @1 0 1 0 %1 80 24 b25e,80x24,0,0,1 b25e,80x24,0,0,1 vim
             ) },
             .contains_tags = &.{ .windows, .focus },
             .check = (struct {
@@ -12250,7 +12904,7 @@ test "pause notification triggers auto-continue and full pause cycle" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -12356,7 +13010,7 @@ test "pause for unknown pane is ignored" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -12410,7 +13064,7 @@ test "two paused panes: one pane's pane_state does not re-initialize the other" 
         .{ .input = .{ .tmux = blockEnd("3.5a") }, .contains_command = "list-windows" },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 165 79 ca97,165x79,0,0[165x40,0,0,0,165x38,0,41,4] bash
+                \\$0 @0 1 0 0 %0 165 79 ca97,165x79,0,0[165x40,0,0,0,165x38,0,41,4] ca97,165x79,0,0[165x40,0,0,0,165x38,0,41,4] bash
             ) },
             .contains_tags = &.{ .windows, .command },
             .check = (struct {
@@ -12529,7 +13183,7 @@ test "pane_mode_changed queues query and updates state on response" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -12596,7 +13250,7 @@ test "pane_mode_changed for unknown pane is ignored" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -12648,7 +13302,7 @@ test "pane_mode_changed empty response means normal mode" {
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -12728,7 +13382,7 @@ test "layout_change mid-capture suppresses output for uninitialized pane" {
         // Receive initial layout with one pane (%0)
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 bash
+                \\$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -12876,7 +13530,7 @@ test "pane state alternate_saved cursor applies to primary screen" {
         // Single pane layout
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 bash
+                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 b25d,80x24,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -12959,7 +13613,7 @@ test "pane state alternate_on keeps the normal-screen scrollback on the primary"
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 bash
+                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 b25d,80x24,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -13098,7 +13752,7 @@ fn testPaneStateMouseModes(
         },
         .{
             .input = .{ .tmux = blockEnd(
-                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 bash
+                \\$0 @0 1 0 0 %0 80 24 b25d,80x24,0,0,0 b25d,80x24,0,0,0 bash
             ) },
             .contains_tags = &.{ .windows, .command },
         },
@@ -13378,7 +14032,7 @@ test "switch-client normal ordering: %end then %session-changed" {
         },
         // The new session's list-windows response builds the topology.
         .{
-            .input = .{ .tmux = blockEnd("$2 @5 1 0 0 %9 83 44 b7dd,83x44,0,0,9 zsh") },
+            .input = .{ .tmux = blockEnd("$2 @5 1 0 0 %9 83 44 b7dd,83x44,0,0,9 b7dd,83x44,0,0,9 zsh") },
             .contains_tags = &.{.windows},
         },
     });
@@ -13413,7 +14067,7 @@ test "post-switch straggler block self-heals via recover" {
         // The REAL list-windows reply is mis-consumed one slot later as the
         // subscribe_titles response (silently discarded). The FIFO is shifted,
         // not broken.
-        .{ .input = .{ .tmux = blockEnd("$2 @5 1 0 0 %9 83 44 b7dd,83x44,0,0,9 zsh") } },
+        .{ .input = .{ .tmux = blockEnd("$2 @5 1 0 0 %9 83 44 b7dd,83x44,0,0,9 b7dd,83x44,0,0,9 zsh") } },
         // The subscribe_titles ack then has no command in flight: the viewer
         // flags the desync and asks for a live recover (forceResync) instead
         // of going defunct. The recover rebuilds the topology.
@@ -13720,6 +14374,133 @@ test "output batch: title set mid-chunk emits one title action at the flush" {
         try testing.expectEqualStrings("batch-title", a.title.name);
     }
     try testing.expectEqual(@as(usize, 1), titles);
+}
+
+// Output that only sets the title is delivered but draws nothing, so the
+// renderer stays asleep. ROOTSHELL (id=nonvisual-output)
+test "output batch: title-only output emits the title without a wake" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+
+    const pane = viewer.panes.get(0).?;
+    var render_mutex: std.Io.Mutex = .init;
+    var wakes: usize = 0;
+    var retitles: usize = 0;
+    const wake_fn = struct {
+        fn wake(ctx: ?*anyopaque) void {
+            const p: *usize = @ptrCast(@alignCast(ctx.?));
+            p.* += 1;
+        }
+    }.wake;
+    const osc_post_fn = struct {
+        fn post(ctx: ?*anyopaque, event: Viewer.PaneOscEvent) void {
+            if (event != .retitled) return;
+            const p: *usize = @ptrCast(@alignCast(ctx.?));
+            p.* += 1;
+        }
+    }.post;
+    pane.attachRenderer(&render_mutex, &wakes, wake_fn, &retitles, osc_post_fn);
+    defer pane.detachRenderer();
+
+    // Visible output wakes, and the wake clears the pending flag.
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = "hello" } } });
+    viewer.endBatch();
+    var visible_actions: std.ArrayList(Viewer.Action) = .empty;
+    viewer.flushAllDeferredPanes(&visible_actions, 0);
+    try testing.expectEqual(@as(usize, 1), wakes);
+    try testing.expect(!pane.stream.handler.visual_output);
+
+    // A new title: one title action and one content edge, no frame.
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 0,
+        .data = "\\033]2;spin\\007",
+    } } });
+    viewer.endBatch();
+    var title_actions: std.ArrayList(Viewer.Action) = .empty;
+    viewer.flushAllDeferredPanes(&title_actions, 0);
+
+    try testing.expectEqual(@as(usize, 0), pane.staged.items.len);
+    try testing.expectEqual(@as(usize, 1), wakes);
+    try testing.expectEqual(@as(usize, 1), retitles);
+    var titles: usize = 0;
+    for (title_actions.items) |a| {
+        if (a != .title) continue;
+        titles += 1;
+        try testing.expectEqualStrings("spin", a.title.name);
+    }
+    try testing.expectEqual(@as(usize, 1), titles);
+
+    // The same title again changes nothing at all.
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 0,
+        .data = "\\033]2;spin\\007",
+    } } });
+    viewer.endBatch();
+    var repeat_actions: std.ArrayList(Viewer.Action) = .empty;
+    viewer.flushAllDeferredPanes(&repeat_actions, 0);
+    try testing.expectEqual(@as(usize, 1), wakes);
+    try testing.expectEqual(@as(usize, 1), retitles);
+
+    // A title and visible output in one flush still wakes.
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 0,
+        .data = "\\033]2;spin2\\007 world",
+    } } });
+    viewer.endBatch();
+    var mixed_actions: std.ArrayList(Viewer.Action) = .empty;
+    viewer.flushAllDeferredPanes(&mixed_actions, 0);
+    try testing.expectEqual(@as(usize, 2), wakes);
+    try testing.expectEqual(@as(usize, 1), retitles);
+}
+
+// A reply path applies staged text and wakes the pane itself. That wake
+// covers the text, so the next title-only flush must not wake again.
+// ROOTSHELL (id=nonvisual-output)
+test "output batch: a wake outside the flush clears the visual flag" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+
+    const pane = viewer.panes.get(0).?;
+    var render_mutex: std.Io.Mutex = .init;
+    var wakes: usize = 0;
+    var dummy_ctx: u8 = 0;
+    const wake_fn = struct {
+        fn wake(ctx: ?*anyopaque) void {
+            const p: *usize = @ptrCast(@alignCast(ctx.?));
+            p.* += 1;
+        }
+    }.wake;
+    const osc_post_fn = struct {
+        fn post(_: ?*anyopaque, _: Viewer.PaneOscEvent) void {}
+    }.post;
+    pane.attachRenderer(&render_mutex, &wakes, wake_fn, &dummy_ctx, osc_post_fn);
+    defer pane.detachRenderer();
+
+    // What `receivedPaneState` does: apply the journal, then wake.
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = "hello" } } });
+    viewer.endBatch();
+    viewer.flushPaneDeferred(null, pane, 0);
+    try testing.expect(pane.stream.handler.visual_output);
+    Viewer.wakePane(pane);
+    try testing.expectEqual(@as(usize, 1), wakes);
+    try testing.expect(!pane.stream.handler.visual_output);
+
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 0,
+        .data = "\\033]2;spin\\007",
+    } } });
+    viewer.endBatch();
+    var actions: std.ArrayList(Viewer.Action) = .empty;
+    viewer.flushAllDeferredPanes(&actions, 0);
+    try testing.expectEqual(@as(usize, 1), wakes);
 }
 
 // ROOTSHELL-TMUX (id=viewer-output-batch)
@@ -14179,4 +14960,180 @@ test "reported background prefers override, then report color, then default" {
     try testing.expectEqual(report, viewer.reportedBackground().?);
     viewer.colors.background.set(override);
     try testing.expectEqual(override, viewer.reportedBackground().?);
+}
+
+// ROOTSHELL-TMUX (id=tmux-floating-panes)
+test "subscribe_layouts command formats refresh-client -B" {
+    const cmd: Command = .subscribe_layouts;
+    var builder: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer builder.deinit();
+    try cmd.formatCommand(&builder.writer);
+    try testing.expectEqualStrings(
+        "refresh-client -B 'ghostty_layout:@*:#{window_layout} #{window_visible_layout} #{window_raw_flags} " ++
+            "#{P:#{?@rootshell-minimized,#{pane_id} ,}}'\n",
+        builder.writer.buffered(),
+    );
+}
+
+// ROOTSHELL-TMUX (id=tmux-floating-panes): verbatim tmux 3.8 output for a
+// window zoomed on %5 with %8 created by `new-pane -A` and focused.
+test "zoom target and above-zoom floats come from the visible layout" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var viewer: Viewer = undefined;
+    viewer.alloc = testing.allocator;
+    viewer.minimized_panes = .empty;
+
+    var window: Viewer.Window = .{
+        .id = 3,
+        .width = 100,
+        .height = 30,
+        .zoomed = true,
+        .active_pane_id = 8,
+        .layout = try Layout.parseServer(alloc,
+            \\{"V":2,"L":{"t":"h","w":100,"h":30,"x":0,"y":0,"c":[{"t":"p","w":50,"h":30,"x":0,"y":0,"l":0,"i":0,"I":"%5"},{"t":"p","w":49,"h":30,"x":51,"y":0,"i":1,"I":"%6"},{"t":"p","w":28,"h":6,"x":51,"y":16,"a":true,"i":3,"z":0,"I":"%8"},{"t":"p","w":28,"h":6,"x":3,"y":3,"i":2,"z":1,"I":"%7"}]}}
+        ),
+    };
+    try viewer.applyFloatState(alloc, &window,
+        \\{"V":2,"L":{"t":"v","w":100,"h":30,"x":0,"y":0,"c":[{"t":"p","w":100,"h":30,"x":0,"y":0,"l":0,"i":0,"I":"%5"},{"t":"p","w":40,"h":9,"x":20,"y":2,"a":true,"i":3,"z":0,"I":"%8"}]}}
+    );
+    try testing.expectEqual(@as(?usize, 5), window.zoomed_pane_id);
+    for (window.layout.floating) |f| {
+        try testing.expectEqual(f.pane == 8, f.above_zoom);
+    }
+    // Moved and resized above the zoom: the visible geometry wins.
+    const above = window.layout.floating[window.layout.floating.len - 1];
+    try testing.expectEqual(@as(usize, 8), above.pane);
+    try testing.expectEqual(@as(isize, 20), above.x);
+    try testing.expectEqual(@as(usize, 40), above.width);
+    try testing.expectEqual(@as(usize, 9), above.height);
+
+    // Unzoomed: no zoom target, whatever the visible layout says.
+    window.zoomed = false;
+    try viewer.applyFloatState(alloc, &window, "{}");
+    try testing.expectEqual(@as(?usize, null), window.zoomed_pane_id);
+}
+
+test "layout hash tells a subscribed layout already applied" {
+    const a = Viewer.layoutHash("{\"V\":2}", "{\"V\":2}", false);
+    try testing.expectEqual(a, Viewer.layoutHash("{\"V\":2}", "{\"V\":2}", false));
+    try testing.expect(a != Viewer.layoutHash("{\"V\":2}", "{\"V\":2}", true));
+}
+
+// ROOTSHELL-TMUX (id=tmux-floating-panes)
+test "minimized panes come from the layout subscription and mark floats" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var viewer: Viewer = undefined;
+    viewer.alloc = testing.allocator;
+    viewer.minimized_panes = .empty;
+    defer {
+        var it = viewer.minimized_panes.iterator();
+        while (it.next()) |kv| testing.allocator.free(kv.value_ptr.*);
+        viewer.minimized_panes.deinit(testing.allocator);
+    }
+
+    try testing.expect(!try viewer.setMinimizedPanes(3, ""));
+    try testing.expect(try viewer.setMinimizedPanes(3, "%7 %12 "));
+    try testing.expect(!try viewer.setMinimizedPanes(3, "%7 %12 "));
+    try testing.expect(viewer.isMinimized(3, 7));
+    try testing.expect(viewer.isMinimized(3, 12));
+    try testing.expect(!viewer.isMinimized(3, 1));
+    try testing.expect(!viewer.isMinimized(4, 7));
+
+    var window: Viewer.Window = .{
+        .id = 3,
+        .width = 100,
+        .height = 30,
+        .active_pane_id = 5,
+        .layout = try Layout.parseServer(alloc,
+            \\{"V":2,"L":{"t":"h","w":100,"h":30,"x":0,"y":0,"c":[{"t":"p","w":100,"h":30,"x":0,"y":0,"a":true,"i":0,"I":"%5"},{"t":"p","w":28,"h":6,"x":51,"y":16,"i":2,"z":0,"I":"%8"},{"t":"p","w":28,"h":6,"x":3,"y":3,"i":1,"z":1,"I":"%7"}]}}
+        ),
+    };
+    try viewer.applyFloatState(alloc, &window, "");
+    for (window.layout.floating) |f| try testing.expectEqual(f.pane == 7, f.minimized);
+
+    // Shown again: the window's value empties.
+    try testing.expect(try viewer.setMinimizedPanes(3, ""));
+    try viewer.applyFloatState(alloc, &window, "");
+    for (window.layout.floating) |f| try testing.expect(!f.minimized);
+}
+
+// ROOTSHELL-TMUX (id=tmux-floating-panes): a minimize changes no layout, so
+// only the subscription's minimized panes re-send the windows.
+test "layout subscription re-sends windows when only minimized panes change" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    defer {
+        var it = viewer.panes.iterator();
+        while (it.next()) |kv| kv.value_ptr.*.clearPendingAttach();
+    }
+
+    const json =
+        \\{"V":2,"L":{"t":"h","w":83,"h":44,"x":0,"y":0,"c":[{"t":"p","w":83,"h":44,"x":0,"y":0,"a":true,"i":0,"I":"%0"},{"t":"p","w":20,"h":5,"x":3,"y":3,"i":1,"z":0,"I":"%1"}]}}
+    ;
+    const Check = struct {
+        fn floatMinimized(actions: []const Viewer.Action) ?bool {
+            for (actions) |action| switch (action) {
+                .windows => |windows| return windows[0].layout.floating[0].minimized,
+                else => {},
+            };
+            return null;
+        }
+    };
+
+    try testViewer(&viewer, &.{
+        .{ .input = .{ .tmux = blockEnd("") } },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{ .id = 1, .name = "test" } } },
+            .contains_command = "refresh-client",
+        },
+        .{ .input = .{ .tmux = blockEnd("") }, .contains_command = "display-message" },
+        .{ .input = .{ .tmux = blockEnd("3.8") }, .contains_command = "list-windows" },
+        .{
+            .input = .{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 " ++ json ++ " " ++ json ++ " bash") },
+            .contains_tags = &.{ .windows, .command },
+        },
+        .{
+            .input = .{ .tmux = .{ .subscription_changed = .{
+                .name = control.layout_subscription_name,
+                .window_id = 0,
+                .value = json ++ " " ++ json ++ " * %1 ",
+            } } },
+            .contains_tags = &.{.windows},
+            .check = (struct {
+                fn check(_: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(@as(?bool, true), Check.floatMinimized(actions));
+                }
+            }).check,
+        },
+        // Unchanged: nothing re-sent.
+        .{
+            .input = .{ .tmux = .{ .subscription_changed = .{
+                .name = control.layout_subscription_name,
+                .window_id = 0,
+                .value = json ++ " " ++ json ++ " * %1 ",
+            } } },
+            .check = (struct {
+                fn check(_: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(@as(?bool, null), Check.floatMinimized(actions));
+                }
+            }).check,
+        },
+        .{
+            .input = .{ .tmux = .{ .subscription_changed = .{
+                .name = control.layout_subscription_name,
+                .window_id = 0,
+                .value = json ++ " " ++ json ++ " * ",
+            } } },
+            .contains_tags = &.{.windows},
+            .check = (struct {
+                fn check(_: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(@as(?bool, false), Check.floatMinimized(actions));
+                }
+            }).check,
+        },
+    });
 }

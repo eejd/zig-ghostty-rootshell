@@ -106,8 +106,8 @@ pub const Descriptor = struct {
         // cleaned up somewhere else.
 
         var copy = self.*;
-        copy.family = if (self.family) |src| try alloc.dupeZ(u8, src) else null;
-        copy.style = if (self.style) |src| try alloc.dupeZ(u8, src) else null;
+        copy.family = if (self.family) |src| try alloc.dupeSentinel(u8, src, 0) else null;
+        copy.style = if (self.style) |src| try alloc.dupeSentinel(u8, src, 0) else null;
         copy.variations = try alloc.dupe(Variation, self.variations);
         return copy;
     }
@@ -136,12 +136,12 @@ pub const Descriptor = struct {
         ));
         if (self.bold) assert(pat.add(
             .weight,
-            .{ .integer = @intFromEnum(fontconfig.Weight.bold) },
+            .{ .integer = @backingInt(fontconfig.Weight.bold) },
             false,
         ));
         if (self.italic) assert(pat.add(
             .slant,
-            .{ .integer = @intFromEnum(fontconfig.Slant.italic) },
+            .{ .integer = @backingInt(fontconfig.Slant.italic) },
             false,
         ));
 
@@ -150,7 +150,7 @@ pub const Descriptor = struct {
         // exclude non-monospace but helps prefer it.
         assert(pat.add(
             .spacing,
-            .{ .integer = @intFromEnum(fontconfig.Spacing.mono) },
+            .{ .integer = @backingInt(fontconfig.Spacing.mono) },
             false,
         ));
 
@@ -248,11 +248,15 @@ pub const Descriptor = struct {
 pub const Fontconfig = struct {
     fc_config: *fontconfig.Config,
 
-    pub fn init(lib: Library) Fontconfig {
+    pub fn init(lib: Library) fontconfig.Error!Fontconfig {
         _ = lib;
-        // safe to call multiple times and concurrently
-        _ = fontconfig.init();
-        return .{ .fc_config = fontconfig.initLoadConfigAndFonts() };
+        // Use the default configuration rather than loading one of our
+        // own. Loading a configuration means parsing every config file
+        // and reading every font cache (or, without caches, scanning every
+        // font), and the default one is loaded anyway when anything else
+        // in the process, such as GTK's text rendering through Pango,
+        // uses fontconfig.
+        return .{ .fc_config = try fontconfig.referenceCurrentConfig() };
     }
 
     pub fn deinit(self: *Fontconfig) void {
@@ -313,25 +317,52 @@ pub const Fontconfig = struct {
             self.* = undefined;
         }
 
+        /// True if the pattern names something `DeferredFace` can load:
+        /// a file and an index within it.
+        fn loadable(pat: *fontconfig.Pattern) bool {
+            const file = pat.get(.file, 0) catch return false;
+            if (file != .string) return false;
+            const index = pat.get(.index, 0) catch return false;
+            return index == .integer;
+        }
+
         pub fn next(self: *DiscoverIterator) fontconfig.Error!?DeferredFace {
-            if (self.i >= self.fonts.len) return null;
+            const font_pattern = while (self.i < self.fonts.len) {
+                // Get the copied pattern from our fontset that has the
+                // attributes configured for rendering.
+                const font_pattern = try self.config.fontRenderPrepare(
+                    self.pattern,
+                    self.fonts[self.i],
+                );
 
-            // Get the copied pattern from our fontset that has the
-            // attributes configured for rendering.
-            const font_pattern = try self.config.fontRenderPrepare(
-                self.pattern,
-                self.fonts[self.i],
-            );
+                // Increment whether we return this font or skip it.
+                self.i += 1;
+
+                // A font we cannot open is no use to us however well it
+                // matches. Fontconfig has been seen to return entries
+                // from a user's cache that carry a charset and a lang
+                // but no file, family or index; accepting one wins the
+                // codepoint for a face that can never load, so skip it
+                // and let the next candidate have it.
+                if (loadable(font_pattern)) break font_pattern;
+
+                log.warn(
+                    "skipping fontconfig match with no file or index",
+                    .{},
+                );
+                font_pattern.destroy();
+            } else return null;
             errdefer font_pattern.destroy();
-
-            // Increment after we return
-            defer self.i += 1;
 
             return DeferredFace{
                 .fc = .{
                     .pattern = font_pattern,
                     .charset = (try font_pattern.get(.charset, 0)).char_set,
-                    .langset = (try font_pattern.get(.lang, 0)).lang_set,
+                    // NOTE: In vast majority of situations this contains a
+                    // `*const LangSet`, but Fontconfig falls back to a simple string
+                    // ("en") if the pattern fails to match any language. Bad bad bad
+                    // bad API design. But we must handle it gracefully here.
+                    .langset = try font_pattern.get(.lang, 0),
                     .variations = self.variations,
                 },
             };
@@ -340,14 +371,127 @@ pub const Fontconfig = struct {
 };
 
 pub const CoreText = struct {
-    pub fn init(lib: Library) CoreText {
+    // On iOS the local notification center reports all registry changes.
+    // macOS also needs distributed notifications, so keep its lookup uncached.
+    const cache_enabled = builtin.os.tag == .ios or builtin.is_test;
+    fallback: if (cache_enabled) FallbackCache else void = if (cache_enabled) .{} else {},
+
+    pub fn init(lib: Library) error{}!CoreText {
         _ = lib;
-        // Required for the "interface" but does nothing for CoreText.
         return .{};
     }
 
     pub fn deinit(self: *CoreText) void {
-        _ = self;
+        if (cache_enabled) self.fallback.deinit();
+    }
+
+    // A pinch creates a new grid at each fractional point size. Share
+    // ordered fallback descriptors across grids, never sized faces or glyphs.
+    const FallbackCache = struct {
+        const c = macos.c;
+        const Entry = struct {
+            codepoint: u32,
+            list: *macos.foundation.Array,
+        };
+
+        lock: std.Io.Mutex = .init,
+        observing: bool = false,
+        entries: [32]?Entry = @splat(null),
+        next: usize = 0,
+        epoch: u64 = 0,
+
+        // Never dereference the observer in the callback. A registration
+        // notification can race teardown or arrive during font discovery.
+        var generation = std.atomic.Value(u64).init(0);
+
+        fn changed(_: c.CFNotificationCenterRef, _: ?*anyopaque, _: c.CFNotificationName, _: ?*const anyopaque, _: c.CFDictionaryRef) callconv(.c) void {
+            _ = generation.fetchAdd(1, .monotonic);
+        }
+
+        fn clear(self: *FallbackCache) void {
+            for (&self.entries) |*slot| {
+                if (slot.*) |item| item.list.release();
+                slot.* = null;
+            }
+            self.next = 0;
+        }
+
+        fn deinit(self: *FallbackCache) void {
+            if (self.observing) c.CFNotificationCenterRemoveObserver(
+                c.CFNotificationCenterGetLocalCenter(),
+                self,
+                c.kCTFontManagerRegisteredFontsChangedNotification,
+                null,
+            );
+            self.clear();
+        }
+
+        fn lookup(self: *FallbackCache, alloc: Allocator, codepoint: u32) !?DiscoverIterator {
+            self.lock.lockUncancelable(global.io());
+            defer self.lock.unlock(global.io());
+            if (!self.observing) {
+                c.CFNotificationCenterAddObserver(
+                    c.CFNotificationCenterGetLocalCenter(),
+                    self,
+                    changed,
+                    c.kCTFontManagerRegisteredFontsChangedNotification,
+                    null,
+                    c.CFNotificationSuspensionBehaviorDeliverImmediately,
+                );
+                self.observing = true;
+            }
+            const current = generation.load(.monotonic);
+            if (self.epoch != current) {
+                self.clear();
+                self.epoch = current;
+            }
+            for (self.entries) |slot| {
+                const entry = slot orelse continue;
+                if (entry.codepoint == codepoint) {
+                    return .{
+                        .alloc = alloc,
+                        .list = try copyMatchingDescriptors(alloc, entry.list),
+                        .variations = &.{},
+                        .i = 0,
+                    };
+                }
+            }
+            return null;
+        }
+
+        fn remember(self: *FallbackCache, codepoint: u32, it: DiscoverIterator, before: u64) void {
+            // Bound retained descriptors as well as the number of keys.
+            if (it.list.len == 0 or it.list.len > 256) return;
+            self.lock.lockUncancelable(global.io());
+            defer self.lock.unlock(global.io());
+            if (before != self.epoch) return;
+            // Use retaining callbacks. The iterator and the cache can be
+            // destroyed in either order, with different allocators.
+            const array = c.CFArrayCreate(null, @ptrCast(@constCast(it.list.ptr)), @intCast(it.list.len), &c.kCFTypeArrayCallBacks) orelse return;
+            const slot = &self.entries[self.next];
+            if (slot.*) |old| old.list.release();
+            slot.* = .{ .codepoint = codepoint, .list = @ptrCast(@constCast(array)) };
+            self.next = (self.next + 1) % self.entries.len;
+        }
+    };
+
+    fn fallbackMatches(self: *CoreText, alloc: Allocator, desc: Descriptor) !DiscoverIterator {
+        if (!cache_enabled or desc.family != null or desc.style != null or
+            desc.bold or desc.italic or desc.monospace or desc.variations.len != 0 or
+            desc.codepoint == 0 or desc.size <= 0) return self.discover(alloc, desc);
+
+        const before = FallbackCache.generation.load(.monotonic);
+        if (try self.fallback.lookup(alloc, desc.codepoint)) |hit| return hit;
+
+        // This query only selects character coverage. Score and
+        // DiscoverIterator.next both open candidates at 12 pt. Match at
+        // that same size so a new zoom level never repeats a system-wide
+        // search for the same symbol. DeferredFace.load still builds a fresh
+        // face at the grid's actual size, including its optical sizing.
+        // Keep this outside the lock shared by renderers.
+        const it = try self.discover(alloc, .{ .codepoint = desc.codepoint, .size = 12 });
+        self.fallback.remember(desc.codepoint, it, before);
+        return it;
     }
 
     /// Warm up the system font registry.
@@ -388,8 +532,11 @@ pub const CoreText = struct {
 
         // Sort our descriptors
         const zig_list = try copyMatchingDescriptors(alloc, list);
-        errdefer alloc.free(zig_list);
-        sortMatchingDescriptors(&desc, zig_list);
+        errdefer {
+            for (zig_list) |item| item.release();
+            alloc.free(zig_list);
+        }
+        try sortMatchingDescriptors(alloc, &desc, zig_list);
 
         return DiscoverIterator{
             .alloc = alloc,
@@ -448,7 +595,7 @@ pub const CoreText = struct {
     }
 
     pub fn discoverFallback(
-        self: *const CoreText,
+        self: *CoreText,
         alloc: Allocator,
         collection: *Collection,
         desc: Descriptor,
@@ -484,7 +631,7 @@ pub const CoreText = struct {
             };
         }
 
-        const it = try self.discover(alloc, desc);
+        const it = try self.fallbackMatches(alloc, desc);
 
         // If our normal discovery doesn't find anything and we have a specific
         // codepoint, then fallback to using CTFontCreateForString to find a
@@ -631,21 +778,30 @@ pub const CoreText = struct {
     }
 
     fn sortMatchingDescriptors(
+        alloc: Allocator,
         desc: *const Descriptor,
         list: []*macos.text.FontDescriptor,
-    ) void {
-        std.mem.sortUnstable(*macos.text.FontDescriptor, list, desc, struct {
-            fn lessThan(
-                desc_inner: *const Descriptor,
-                lhs: *macos.text.FontDescriptor,
-                rhs: *macos.text.FontDescriptor,
-            ) bool {
-                const lhs_score: Score = .score(desc_inner, lhs);
-                const rhs_score: Score = .score(desc_inner, rhs);
-                // Higher score is "less" (earlier)
-                return lhs_score.int() > rhs_score.int();
+    ) !void {
+        if (list.len < 2) return;
+
+        // Scoring opens the font and reads several OpenType tables.
+        // Do this once per candidate, not twice per comparison on every
+        // fallback search as a pinch builds new font grids.
+        const Ranked = struct {
+            descriptor: *macos.text.FontDescriptor,
+            score: Score,
+
+            fn higher(_: void, lhs: @This(), rhs: @This()) bool {
+                return lhs.score.int() > rhs.score.int();
             }
-        }.lessThan);
+        };
+        const ranked = try alloc.alloc(Ranked, list.len);
+        defer alloc.free(ranked);
+        for (ranked, list) |*entry, item| {
+            entry.* = .{ .descriptor = item, .score = .score(desc, item) };
+        }
+        std.mem.sortUnstable(Ranked, ranked, {}, Ranked.higher);
+        for (list, ranked) |*item, entry| item.* = entry.descriptor;
     }
 
     /// We represent our sorting score as a packed struct so that we
@@ -885,7 +1041,7 @@ pub const CoreText = struct {
             const fuzzy_type = @TypeOf(self.fuzzy_style);
             self.fuzzy_style = @intCast(style_str.len);
             for (desired_styles) |s| {
-                if (std.ascii.indexOfIgnoreCase(style_str, s) != null) {
+                if (std.ascii.findIgnoreCase(style_str, s) != null) {
                     self.fuzzy_style -|= @intCast(s.len);
                 }
             }
@@ -965,7 +1121,9 @@ pub const CoreText = struct {
 pub const Windows = struct {
     lib: Library,
 
-    pub fn init(lib: Library) Windows {
+    /// Never fails, but returns an error union to match the other
+    /// discovery backends, whose init can.
+    pub fn init(lib: Library) error{}!Windows {
         return .{ .lib = lib };
     }
 
@@ -1092,8 +1250,7 @@ pub const Windows = struct {
                 "SYSTEMROOT",
             ) catch return null;
             defer self.alloc.free(systemroot);
-            return std.fmt.allocPrintSentinel(
-                self.alloc,
+            return self.alloc.printSentinel(
                 "{s}\\Fonts",
                 .{systemroot},
                 0,
@@ -1106,8 +1263,7 @@ pub const Windows = struct {
                 "LOCALAPPDATA",
             ) catch return null;
             defer self.alloc.free(local_appdata);
-            return std.fmt.allocPrintSentinel(
-                self.alloc,
+            return self.alloc.printSentinel(
                 "{s}\\Microsoft\\Windows\\Fonts",
                 .{local_appdata},
                 0,
@@ -1124,11 +1280,12 @@ pub const Windows = struct {
                 .done => return null,
             };
 
-            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const full_path = std.fmt.bufPrintZ(
+            var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const full_path = std.mem.printSentinel(
                 &path_buf,
                 "{s}\\{s}",
                 .{ dir_path, name },
+                0,
             ) catch return null;
 
             const is_ttc = std.ascii.endsWithIgnoreCase(name, ".ttc");
@@ -1171,7 +1328,7 @@ pub const Windows = struct {
             full_path: []const u8,
             face_index: i32,
         ) !DeferredFace {
-            const path_owned = try self.alloc.dupeZ(u8, full_path);
+            const path_owned = try self.alloc.dupeSentinel(u8, full_path, 0);
             errdefer self.alloc.free(path_owned);
 
             const presentation: Presentation =
@@ -1234,7 +1391,7 @@ test "fontconfig" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var fc = Fontconfig.init(lib);
+    var fc = try Fontconfig.init(lib);
     defer fc.deinit();
     var it = try fc.discover(alloc, .{ .family = "monospace", .size = 12 });
     defer it.deinit();
@@ -1249,7 +1406,7 @@ test "fontconfig codepoint" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var fc = Fontconfig.init(lib);
+    var fc = try Fontconfig.init(lib);
     defer fc.deinit();
     var it = try fc.discover(alloc, .{ .codepoint = 'A', .size = 12 });
     defer it.deinit();
@@ -1274,7 +1431,7 @@ test "coretext" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var ct = CoreText.init(lib);
+    var ct = try CoreText.init(lib);
     defer ct.deinit();
     var it = try ct.discover(alloc, .{ .family = "Monaco", .size = 12 });
     defer it.deinit();
@@ -1295,7 +1452,7 @@ test "coretext codepoint" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var ct = CoreText.init(lib);
+    var ct = try CoreText.init(lib);
     defer ct.deinit();
     var it = try ct.discover(alloc, .{ .codepoint = 'A', .size = 12 });
     defer it.deinit();
@@ -1307,6 +1464,82 @@ test "coretext codepoint" {
 
     // Should have other codepoints too
     try testing.expect(face.hasCodepoint('B', null));
+}
+
+test "coretext fallback cache shares descriptors across sizes and invalidates" {
+    if (options.backend != .coretext and options.backend != .coretext_freetype)
+        return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+    var ct = try CoreText.init(lib);
+    defer ct.deinit();
+
+    const desc: Descriptor = .{ .codepoint = 0x203B, .size = 17.1 };
+    var first = try ct.fallbackMatches(alloc, desc);
+    defer first.deinit();
+    try testing.expect(first.list.len > 0);
+    var other = desc;
+    other.size = 31.5;
+    var hit = try ct.fallbackMatches(alloc, other);
+    defer hit.deinit();
+    try testing.expectEqualSlices(*macos.text.FontDescriptor, first.list, hit.list);
+    try testing.expect(try ct.fallback.lookup(alloc, 0x23BF) == null);
+
+    // Compare the entire ranking with uncached lookups on either side
+    // of the original size. No atlas or loaded face is shared.
+    for ([_]f32{ 8, 17.1, 31.5, 72 }) |points| {
+        var direct = try ct.discover(alloc, .{ .codepoint = desc.codepoint, .size = points });
+        defer direct.deinit();
+        try testing.expectEqual(direct.list.len, hit.list.len);
+        for (direct.list, hit.list) |expected, cached| {
+            try testing.expect(macos.c.CFEqual(expected, cached) != 0);
+        }
+    }
+
+    other.bold = true;
+    var styled = try ct.fallbackMatches(alloc, other);
+    defer styled.deinit();
+    try testing.expectEqual(1, ct.fallback.next);
+
+    CoreText.FallbackCache.changed(null, null, null, null, null);
+    try testing.expect(try ct.fallback.lookup(alloc, desc.codepoint) == null);
+    // An outstanding hit still owns its descriptors after invalidation.
+    var face = (try hit.next()).?;
+    defer face.deinit();
+    try testing.expect(face.hasCodepoint(desc.codepoint, null));
+}
+
+test "coretext fallback ranking preserves descriptor order" {
+    if (options.backend != .coretext and options.backend != .coretext_freetype)
+        return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    // Use the same candidates for both sorts. The installed fonts and
+    // the number of equal scores vary with the OS.
+    const desc: Descriptor = .{ .codepoint = 0x203B, .size = 17 };
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+    var ct = try CoreText.init(lib);
+    defer ct.deinit();
+    var it = try ct.discover(alloc, desc);
+    defer it.deinit();
+    if (it.list.len < 2) return error.SkipZigTest;
+    const list = try alloc.dupe(*macos.text.FontDescriptor, it.list);
+    defer alloc.free(list);
+    std.mem.reverse(*macos.text.FontDescriptor, list);
+    const expected = try alloc.dupe(*macos.text.FontDescriptor, list);
+    defer alloc.free(expected);
+    std.mem.sortUnstable(*macos.text.FontDescriptor, expected, &desc, struct {
+        fn higher(d: *const Descriptor, a: *macos.text.FontDescriptor, b: *macos.text.FontDescriptor) bool {
+            return CoreText.Score.score(d, a).int() > CoreText.Score.score(d, b).int();
+        }
+    }.higher);
+    try CoreText.sortMatchingDescriptors(alloc, &desc, list);
+    try testing.expectEqualSlices(*macos.text.FontDescriptor, expected, list);
 }
 
 test "coretext sorting" {
@@ -1327,7 +1560,7 @@ test "coretext sorting" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var ct = CoreText.init(lib);
+    var ct = try CoreText.init(lib);
     defer ct.deinit();
 
     // We try to get a Regular, Italic, Bold, & Bold Italic version of SF Pro,
@@ -1403,7 +1636,7 @@ test "windows" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var win = Windows.init(lib);
+    var win = try Windows.init(lib);
     defer win.deinit();
 
     // Arial ships on every stock Windows install.

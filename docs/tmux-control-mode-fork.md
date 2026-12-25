@@ -96,6 +96,30 @@ These must remain byte-stable. Mirror any change in `rootshell`.
   `CTmuxOp` (= `ghostty_tmux_op_s`) and `CTmuxLayoutInfo` (= `ghostty_tmux_layout_info_s`);
   exports `ghostty_tmux_reconcile_op_count` / `ghostty_tmux_reconcile_op` /
   `ghostty_tmux_reconcile_free` / `ghostty_tmux_layout_info` / `ghostty_tmux_layout_child`.
+  `CTmuxLayoutKind` gained `empty = 3` (append-only): a window whose every pane
+  floats has no tiled tree.
+- **Floating panes (`id=embedded-capi-floating` / `id=ghostty-h-tmux-floating`,
+  `id=tmux-floating-panes`):** the control client sets `new-layouts` beside
+  `pause-after` (older servers skip a flag they don't know), so tmux 3.8 sends
+  JSON layouts (`{"V":2,"L":...}`), the only form that reports floating panes.
+  `Layout.parseServer` takes either form; floating leaves (those with a `z`) are
+  lifted into the root's `floating` (back to front), a split left with one tiled
+  child collapses into it, and a window with no tiled pane gets `.empty`.
+  Floating panes are created, sized and pruned like leaves; only the sole TILED
+  pane rewrites its `resize-pane` into the client size. The app reads them with
+  `ghostty_tmux_layout_format` (2 = JSON, i.e. tmux 3.8+),
+  `ghostty_tmux_layout_floating_count` and `ghostty_tmux_layout_floating`
+  (`ghostty_tmux_floating_pane_s {pane_id, x, y, width, height, z, above_zoom,
+  minimized}`, content cells, x/y may be negative, z 0 = front). While zoomed,
+  `#{window_visible_layout}` names the zoomed pane and the floats kept above it
+  (`above_zoom`). A move or raise by another client sends no `%layout-change`,
+  so a `ghostty_layout` subscription (`subscribe_layouts`, queued when any
+  layout is JSON) reports `<layout> <visible-layout> <raw-flags> <minimized>`
+  per window; a value `%layout-change` already applied is skipped by hash.
+  tmux has no hidden floating panes: a client minimizes one by setting the pane
+  option `@rootshell-minimized` (`control.minimized_option`), whose panes the
+  subscription lists; the viewer keeps each window's list (`minimized_panes`)
+  and marks the floats `minimized`.
 - **Pane creation / resize / detach / command / active / resume:** `ghostty_surface_new_tmux_pane` (`id=embedded-new-tmux-pane`),
   `ghostty_surface_tmux_set_client_size` (`id=embedded-set-client-size`),
   `ghostty_surface_tmux_detach` (`id=embedded-tmux-detach`),
@@ -171,6 +195,28 @@ These must remain byte-stable. Mirror any change in `rootshell`.
   clears the saved gateway projection and rejoins the ordinary shell scrollback
   path, preserving its layout-deferred token until a correctly sized callback
   claims it exactly once,
+  `ghostty_surface_tmux_link_lost` (`id=embedded-tmux-link-lost`): the
+  gateway's transport dropped and its `tmux -CC` client died with it (plain SSH,
+  not tssh). Keeps the projected panes, discards their input and writes nothing
+  until the next client's `ESC P 1000 p` (a login shell may be reading; the snapshot reports
+  `viewer_state` 5 meanwhile). `dcs.Handler` recognizes that preamble
+  while already hooked (`id=dcs-tmux-new-client`) with or without this call, and
+  `Viewer.restartForNewClient` (`id=viewer-new-client`) then probes, sends flags
+  and subscriptions again (they belong to a client; it stays sizeless like at
+  startup) and recaptures every
+  pane. Pane input and app commands stay suspended until
+  its windows are listed (a restarted server reuses ids, so the panes are also
+  blanked, and their titles and minimized panes dropped, if the server process is
+  another one), and any meant
+  for the windows of an earlier client are dropped: each carries the client its
+  pane was last shown for (`id=termio-msg-tmux-write`), shell output meanwhile is
+  held and painted if no client ever comes (`id=streamhandler-shell-output`), a detach requested
+  meanwhile is sent instead of the rebuild, and `tmux_end_without_client` skips the exit
+  drain when no client ever came. `sync_begin` carries a `client_generation`
+  (`id=snapshot-client-generation`) that changes when another client's windows
+  arrive; the app passes it on with `ghostty_surface_tmux_adopt_client`
+  (`id=embedded-tmux-adopt-client`), then re-sends the global size and its per-window ones (in that
+  order: a client's first size makes tmux apply 80x24 to windows it has none for),
   `ghostty_surface_tmux_force_exit` (`id=embedded-tmux-force-exit`) — the
   watchdog's give-up path: forcibly exits control mode LOCALLY (tears down the
   viewer, emits the empty-topology snapshot so the app prunes via the normal
@@ -220,9 +266,9 @@ These must remain byte-stable. Mirror any change in `rootshell`.
 **Verify the ABI** (from the `ghostty-dec20` repo, after a build):
 ```bash
 nm macos/GhosttyKitAppStore.xcframework/ios-arm64/libghostty-internal.a \
-  | grep -E '_ghostty_(tmux|surface_new_tmux|surface_tmux_(set_client|detach|command|active|resume|resume_prioritized|recover|reset|reset_prioritized|reprobe|force_exit))' | sort -u
+  | grep -E '_ghostty_(tmux|surface_new_tmux|surface_tmux_(set_client|detach|command|active|resume|resume_prioritized|recover|reset|reset_prioritized|reprobe|adopt_client|link_lost|end_without_client|force_exit))' | sort -u
 ```
-Expect 19 `T` (defined text) symbols:
+Expect 22 `T` (defined text) symbols:
 `_ghostty_surface_new_tmux_pane`, `_ghostty_surface_tmux_set_client_size`,
 `_ghostty_surface_tmux_detach`, `_ghostty_surface_tmux_command`,
 `_ghostty_surface_tmux_command_with_reply`,
@@ -230,7 +276,8 @@ Expect 19 `T` (defined text) symbols:
 `_ghostty_surface_tmux_resume_prioritized`,
 `_ghostty_surface_tmux_resume_abort`, `_ghostty_surface_tmux_recover`,
 `_ghostty_surface_tmux_reset`, `_ghostty_surface_tmux_reset_prioritized`,
-`_ghostty_surface_tmux_reprobe`,
+`_ghostty_surface_tmux_reprobe`, `_ghostty_surface_tmux_adopt_client`,
+`_ghostty_surface_tmux_link_lost`, `_ghostty_surface_tmux_end_without_client`,
 `_ghostty_surface_tmux_force_exit`, `_ghostty_tmux_layout_child`,
 `_ghostty_tmux_layout_info`, `_ghostty_tmux_reconcile_free`,
 `_ghostty_tmux_reconcile_op`, `_ghostty_tmux_reconcile_op_count`. Also
@@ -289,7 +336,7 @@ REORDER` note; behavioral hooks in `dcs.zig` / `stream_handler.zig` / `parse_tab
 
 ### `id` registry
 
-242 hook ids across 31 files (the table below enumerates the Tier C/D upstream-hooked
+277 hook ids across 31 files (the table below enumerates the Tier C/D upstream-hooked
 files; the fork-owned sidecars `src/Surface_tmux.zig`, `src/apprt/surface_tmux.zig`,
 `src/termio/Tmux.zig`, and the `src/terminal/tmux_cc/*` parser also carry `id=`-tagged hooks
 but are carried forward verbatim, so they are not re-listed here). Regenerate the full list
@@ -301,21 +348,21 @@ grep -rn 'ROOTSHELL-TMUX' src/ include/ | grep -oE 'id=[a-z0-9-]+' | sort -u
 | File | ids |
 |------|-----|
 | `src/apprt/action.zig` | `action-reconcile-variant` (FROZEN), `action-key-variant` (FROZEN), `action-reconcile-struct` (FROZEN) |
-| `src/apprt/embedded.zig` | `embedded-capi-reconcile` (FROZEN), `embedded-new-tmux-pane` (FROZEN), `embedded-set-client-size` (FROZEN), `embedded-tmux-detach` (FROZEN), `embedded-tmux-command` (FROZEN), `embedded-tmux-active` (FROZEN), `embedded-tmux-resume-prioritized` (FROZEN), `embedded-tmux-resume-abort` (FROZEN), `embedded-tmux-recover` (FROZEN), `embedded-tmux-reset` (FROZEN), `embedded-tmux-reset-prioritized` (FROZEN), `embedded-tmux-reprobe` (FROZEN), `embedded-tmux-force-exit` (FROZEN), `embedded-tmux-flush-deferred` (FROZEN), `embedded-new-tmux-pane-fn`, `embedded-init-tmux-pane-fn`, `embedded-relay-field`, `embedded-relay-deinit`, `embedded-ui-terminal-arm` |
+| `src/apprt/embedded.zig` | `embedded-capi-reconcile` (FROZEN), `embedded-new-tmux-pane` (FROZEN), `embedded-set-client-size` (FROZEN), `embedded-tmux-detach` (FROZEN), `embedded-tmux-command` (FROZEN), `embedded-tmux-active` (FROZEN), `embedded-tmux-resume-prioritized` (FROZEN), `embedded-tmux-resume-abort` (FROZEN), `embedded-tmux-recover` (FROZEN), `embedded-tmux-reset` (FROZEN), `embedded-tmux-reset-prioritized` (FROZEN), `embedded-tmux-reprobe` (FROZEN), `embedded-tmux-adopt-client` (FROZEN), `embedded-tmux-link-lost` (FROZEN), `embedded-tmux-end-without-client` (FROZEN), `embedded-tmux-force-exit` (FROZEN), `embedded-tmux-flush-deferred` (FROZEN), `embedded-capi-floating` (FROZEN), `embedded-new-tmux-pane-fn`, `embedded-init-tmux-pane-fn`, `embedded-relay-field`, `embedded-relay-deinit`, `embedded-ui-terminal-arm` |
 | `src/apprt/surface.zig` | `apprt-surface-tmux-types-extracted`, `apprt-msg-topology`, `apprt-msg-write`, `apprt-msg-focus`, `apprt-msg-title`, `apprt-relay-writer` |
 | `src/Surface.zig` | `surface-reconcile-extracted`, `surface-initoptions-backend`, `surface-init-backend-select`, `surface-arm-topology`, `surface-arm-write`, `surface-send-keys-untracked`, `surface-paste-atomic`, `surface-arm-focus`, `surface-arm-title` |
-| `src/termio/stream_handler.zig` | `streamhandler-viewer-field`, `streamhandler-force-unhook-field`, `streamhandler-deinit-viewer`, `streamhandler-changeconfig-disable`, `streamhandler-changeconfig-colors`, `streamhandler-set-client-size`, `streamhandler-pump-command-queue`, `streamhandler-write-tracked-command`, `streamhandler-record-tracked`, `streamhandler-record-untracked`, `streamhandler-pane-command`, `streamhandler-detach`, `streamhandler-tmux-active`, `streamhandler-tmux-active-flag`, `streamhandler-dcs-ground`, `streamhandler-block-fifo-filter`, `streamhandler-command-tracked`, `streamhandler-windows-empty-guard`, `streamhandler-dcs-dispatch`, `streamhandler-broken-control-unhook`, `streamhandler-tmux-teardown`, `streamhandler-gateway-menu`, `streamhandler-suppress-gateway-reports`, `snapshot-feed-pane-titles`, `streamhandler-resume-resend-probe`, `streamhandler-resume-abort`, `streamhandler-force-resync`, `streamhandler-force-reset`, `streamhandler-force-exit`, `streamhandler-unlocked-io`, `streamhandler-post-exit-drain`, `tmux-debug-mirror`, `tmux-debug-snapshot-struct` (FROZEN), `tmux-debug-read-progress`, `viewer-cursor-style-default`, `streamhandler-detach-echo` |
+| `src/termio/stream_handler.zig` | `streamhandler-viewer-field`, `streamhandler-new-client`, `streamhandler-shell-output`, `streamhandler-force-unhook-field`, `streamhandler-deinit-viewer`, `streamhandler-changeconfig-disable`, `streamhandler-changeconfig-colors`, `streamhandler-set-client-size`, `streamhandler-pump-command-queue`, `streamhandler-write-tracked-command`, `streamhandler-record-tracked`, `streamhandler-record-untracked`, `streamhandler-pane-command`, `streamhandler-detach`, `streamhandler-tmux-active`, `streamhandler-tmux-active-flag`, `streamhandler-dcs-ground`, `streamhandler-block-fifo-filter`, `streamhandler-command-tracked`, `streamhandler-windows-empty-guard`, `streamhandler-dcs-dispatch`, `streamhandler-broken-control-unhook`, `streamhandler-tmux-teardown`, `streamhandler-gateway-menu`, `streamhandler-suppress-gateway-reports`, `snapshot-feed-pane-titles`, `streamhandler-resume-resend-probe`, `streamhandler-resume-abort`, `streamhandler-force-resync`, `streamhandler-force-reset`, `streamhandler-force-exit`, `streamhandler-unlocked-io`, `streamhandler-post-exit-drain`, `tmux-debug-mirror`, `tmux-debug-snapshot-struct` (FROZEN), `tmux-debug-read-progress`, `viewer-cursor-style-default`, `streamhandler-detach-echo` |
 | `src/termio/backend.zig` | `backend-kind`, `backend-config-tmux`, `backend-tmux`, `backend-threaddata-tmux` |
-| `src/termio/Termio.zig` | `termio-derived-config`, `termio-derived-init`, `termio-stream-config`, `termio-tmux-mutex`, `termio-tmux-process-output` |
-| `src/terminal/dcs.zig` | `dcs-tmux-enter`, `dcs-can-sub-abort`, `dcs-is-inactive`, `dcs-begin-tmux-resync`, `dcs-tmux-take-recover`, `dcs-tmux-probe-echo`, `dcs-tmux-max-bytes` (tmux parser must NOT inherit the 1 MiB handler cap), `dcs-tmux-put-error` (parser failure → `.broken`, never silent `.ignore`) (rest gated by `build_options.tmux_control_mode`) |
+| `src/termio/Termio.zig` | `termio-derived-config`, `termio-derived-init`, `termio-stream-config`, `termio-tmux-mutex`, `termio-tmux-link-lost-barrier`, `termio-tmux-process-output` |
+| `src/terminal/dcs.zig` | `dcs-tmux-enter`, `dcs-tmux-new-client`, `dcs-can-sub-abort`, `dcs-is-inactive`, `dcs-begin-tmux-resync`, `dcs-tmux-take-recover`, `dcs-tmux-probe-echo`, `dcs-tmux-max-bytes` (tmux parser must NOT inherit the 1 MiB handler cap), `dcs-tmux-put-error` (parser failure → `.broken`, never silent `.ignore`) (rest gated by `build_options.tmux_control_mode`) |
 | `src/terminal/parse_table.zig` | `parsetable-dcs-utf8-passthrough`, `parsetable-dcs-utf8-test` |
 | `src/terminal/stream_terminal.zig` | `streamterm-dcs-st`, `streamterm-dcs-can-sub` |
-| `src/termio/message.zig` | `termio-msg-set-client-size`, `termio-msg-pane-command`, `termio-msg-send-keys`, `termio-msg-track-command`, `termio-msg-detach`, `termio-msg-resume`, `termio-msg-resume-abort`, `termio-msg-recover`, `termio-msg-reset`, `termio-msg-force-exit`, `termio-msg-flush-deferred` |
-| `src/termio/Thread.zig` | `thread-set-client-size`, `thread-pane-command`, `thread-send-keys`, `thread-track-command`, `thread-detach`, `thread-resume`, `thread-resume-abort`, `thread-recover`, `thread-reset`, `thread-force-exit`, `thread-tmux-write-record-atomic` |
+| `src/termio/message.zig` | `termio-msg-set-client-size`, `termio-msg-link-lost`, `termio-msg-end-without-client`, `termio-msg-tmux-write`, `termio-msg-adopt-client`, `termio-msg-pane-command`, `termio-msg-send-keys`, `termio-msg-track-command`, `termio-msg-detach`, `termio-msg-resume`, `termio-msg-resume-abort`, `termio-msg-recover`, `termio-msg-reset`, `termio-msg-force-exit`, `termio-msg-flush-deferred` |
+| `src/termio/Thread.zig` | `thread-set-client-size`, `thread-link-lost`, `thread-pane-command`, `thread-send-keys`, `thread-track-command`, `thread-detach`, `thread-resume`, `thread-resume-abort`, `thread-recover`, `thread-reset`, `thread-force-exit`, `thread-tmux-write-record-atomic` |
 | `src/termio.zig` | `termio-tmux-export` |
 | `src/termio/mailbox.zig` | `mailbox-send-bounded` |
 | `src/config/Config.zig` | `config-tmux-control-mode` |
-| `include/ghostty.h` | `ghostty-h-action-enum` (FROZEN), `ghostty-h-reconcile` (FROZEN), `ghostty-h-set-client-size` (FROZEN), `ghostty-h-tmux-detach` (FROZEN), `ghostty-h-tmux-command` (FROZEN), `ghostty-h-tmux-active` (FROZEN), `ghostty-h-tmux-resume` (FROZEN), `ghostty-h-tmux-resume-prioritized` (FROZEN), `ghostty-h-tmux-resume-abort` (FROZEN), `ghostty-h-tmux-recover` (FROZEN), `ghostty-h-tmux-reset` (FROZEN), `ghostty-h-tmux-reset-prioritized` (FROZEN), `ghostty-h-tmux-force-exit` (FROZEN), `ghostty-h-tmux-flush-deferred` (FROZEN), `ghostty-h-tmux-debug-snapshot` (FROZEN) |
+| `include/ghostty.h` | `ghostty-h-action-enum` (FROZEN), `ghostty-h-reconcile` (FROZEN), `ghostty-h-set-client-size` (FROZEN), `ghostty-h-tmux-detach` (FROZEN), `ghostty-h-tmux-command` (FROZEN), `ghostty-h-tmux-active` (FROZEN), `ghostty-h-tmux-resume` (FROZEN), `ghostty-h-tmux-resume-prioritized` (FROZEN), `ghostty-h-tmux-resume-abort` (FROZEN), `ghostty-h-tmux-recover` (FROZEN), `ghostty-h-tmux-reset` (FROZEN), `ghostty-h-tmux-adopt-client` (FROZEN), `ghostty-h-tmux-link-lost` (FROZEN), `ghostty-h-tmux-end-without-client` (FROZEN), `ghostty-h-tmux-reset-prioritized` (FROZEN), `ghostty-h-tmux-force-exit` (FROZEN), `ghostty-h-tmux-flush-deferred` (FROZEN), `ghostty-h-tmux-debug-snapshot` (FROZEN), `ghostty-h-tmux-floating` (FROZEN) |
 
 ---
 
@@ -329,11 +376,16 @@ grep -rn 'ROOTSHELL-TMUX' src/ include/ | grep -oE 'id=[a-z0-9-]+' | sort -u
 3. **Tier C/D hooked upstream files:** for each conflicted file, run
    `grep -n ROOTSHELL-TMUX <file>` and re-apply each marked hook using its `reapply:` note
    and the registry above. Check off every `id` for that file.
-4. Rebuild. Requires Zig 0.16 (`brew install zig`); the old visionOS stdlib
-   patching is gone, 0.16 has those fixes.
+4. Rebuild. Requires Zig 0.17; the old visionOS stdlib patching is gone, 0.16
+   and later have those fixes.
    ```bash
-   zig build test            # fast iteration; compiles everything for the host
+   # fast iteration; compiles everything for the host. The default test step
+   # also runs upstream's macOS app build, which the fork doesn't ship.
+   zig build test -Demit-macos-app=false -Demit-xcframework=false
    ```
+   A tmux build (`tmux_control_mode`) skips the upstream stream tests that
+   model the stock DCS exits (`id=parsetable-dcs-utf8-passthrough`); they run
+   in `zig build test-lib-vt`, which builds without tmux.
 5. **ABI verify** (see "Frozen C ABI contract"): `nm` the static archive for the tmux
    symbols; `git diff include/ghostty.h` should be comment-only.
 6. Run tests: `zig build test` (covers `src/terminal/tmux_cc/integration_test.zig` and the
@@ -353,7 +405,7 @@ nm macos/GhosttyKitAppStore.xcframework/ios-arm64/libghostty-internal.a \
   | grep -cE '_ghostty_(tmux|surface_new_tmux|surface_tmux_(set_client|detach|command|active))'   # expect 11 (command_with_reply matches too)
 # No stale upstream tmux/ path references crept back in:
 grep -rn 'terminal/tmux/' src/ --include='*.zig' | grep -v 'tmux_cc/'      # expect empty
-# Hook ids present (compare against the previous sync, currently 260):
+# Hook ids present (compare against the previous sync, currently 287):
 grep -rn 'ROOTSHELL' src/ include/ | grep -oE 'id=[a-z0-9-]+' | sort -u | wc -l
 ```
 
@@ -370,18 +422,24 @@ disappears.
 |---|---|
 | iOS/visionOS/Catalyst port | `src/termio/Pipe.zig`, `backend.Kind.{pipe,tmux}`, `Command.startPosixSpawnPty`, `pty.zig` `.ios => PosixPty`, the `.maccatalyst` arms (incl. `renderer/generic.zig` display-link arms, `preThreadDeinit`) |
 | Live environ (`id=global-live-environ`, `id=surface-exec-env-scope`) | `global.zig` `liveEnviron()`: `environ()`/`environMap()` must re-read `std.c.environ`, never return the `ghostty_init` snapshot; `os/file.zig` `allocTmpDir` dupes on POSIX; `Surface.zig` builds the env map only in the exec branch. The host app calls `setenv` all process long; a cached slice crashes in `Environ.createMap` |
-| Smooth scroll / rubber band / bottom inset | `setSmoothScrollOffset`, `setRubberBandOffset`, `scrollToRowSmooth`, `setBottomInset`, `posToViewportLocked`; `render.zig` `beginUpdateExtraRows` (a shim over upstream `overscan_request.below` that also places a cursor in the overscan), `renderRows`, and `linkRows` in `string`/`linkCells`; `rebuildCells` sizes the grid from `renderRows()`, and `link.zig`, `redact.zig`, `Overlay.zig` read only `rowDataRange()` |
+| Smooth scroll / rubber band / bottom inset | `setSmoothScrollOffset`, `setRubberBandOffset`, `scrollToRowSmooth`, `setBottomInset`, `posToViewportLocked`; `render.zig` `beginUpdateExtraRows` (a shim over upstream `overscan_request.below` that also places a cursor in the overscan), `renderRows`, and `linkRows` in `string`/`linkCells`; `rebuildCells` sizes the grid from `renderRows()`, and `link.zig`, `redact.zig`, `Overlay.zig` read only `rowDataRange()`; Kitty placements in the overscan rows come positioned from upstream's RenderState (negative `y` above the viewport), so `renderer/image.zig` only adds `grid_row_shift` when drawing |
 | HDR / EDR boost | `Metal.zig` `hdr_boost` / `setHDRBoost`, `brightness_gain`, `apply_brightness` in shaders.metal |
 | Shared Metal device | `metal/Device.zig` `.maccatalyst`/`.visionos` arms in `chooseDevice` and the `.shared` storage mode |
-| Display link | `IOSDisplayLink`, `vsyncTicking`, `reconcileLinkIdleLocked`, `setFrameRateRange`; `drawFrameLocked` must keep excluding `sync` from `needs_redraw`, and `syncDisplayLink` returns before upstream's per-frame parking on iOS-family targets |
+| Display link | `IOSDisplayLink`, `vsyncTicking`, `reconcileLinkIdleLocked`, `setFrameRateRange`; `generic.zig` `DisplayLink` is upstream's `DisplayLink.zig` (CVDisplayLink, started and stopped on the main thread) on `.macos` only and `IOSDisplayLink` for `ios_family` (`.ios`, `.maccatalyst`, `.visionos`), and every site that creates, starts, stops or frees the link splits on `ios_family`: Catalyst must never take a `.macos` arm; `drawFrameLocked` must keep excluding `sync` from `needs_redraw`, and `syncDisplayLink` returns before upstream's per-frame parking on iOS-family targets |
 | Hidden-surface gate | `drawFrameLocked` `if (!self.visible) return false` and the `ROOTSHELL-PRESENT` lease right after it, both before the swap chain rebuild |
+| Redraw only what changed | `renderer/damage.zig`; `ROOTSHELL-DAMAGE` in `generic.zig`: `noteDamage` after the cursor and preedit in `rebuildCells`, the `frameUnchanged` skip and `drawStrips` in `drawFrameLocked`, `invalidateDamage` (before `releaseFrame` in `frameCompleted`, and in `frameCancelled`, `setVisible`, `setPresentationHealth`, `Surface.refreshCallback`), the small-damage rule in `reconcileLinkIdleLocked`; `RenderPass.setScissor` and `base_instance` |
+| Output wake coalescing | `ROOTSHELL-COALESCE`: `Thread.zig` `output_wakeup`, `outputWakeupCallback`, `render`; `vsyncPacing` in `Thread.drawFrame`; `Surface.zig` hands termio `output_wakeup` and calls `noteUserInput`; `State.output_wake_pending`, set in `stream_handler.queueRender` |
+| Render counters and check mode | `ROOTSHELL-PERF`: `renderer/perf.zig`, `ghostty_surface_render_stats`, `ghostty_render_debug_set_flags`, `verifyAgainstFullRedraw`, `Metal.beginOffscreenFrame`, `Target.firstDifference` |
 | iTerm2 inline images | `Terminal.iterm2Image`, `terminal/iterm2/images.zig`, `graphics_storage.iterm2_loading`; `osc.Parser.nextSlice` must classify the 1337 key (`osc_1337_classify_pending`) before its bulk copy, or image payloads drop at 2 KB; `iterm2_image` stays last in the `osc.zig` and `stream.zig` key lists |
 | IPv6 word selection | `Screen.selectWordOrIPv6`, and that `selectWordBetween` calls it |
 | Multi-row link extension | `terminal/link_extend.zig`, `renderer/link.zig` `extendMatchAcrossRows` |
 | Cursor blink modes | `config.CursorBlinkMode`, `.rootshell` arm in `renderer/cell.zig`, `computeBlinkAlpha` |
 | Display-only redaction | `renderer/redact.zig`, `render.zig` `rebuildViewportRow` |
 | Screen dump / external IO C API | the `ghostty_surface_dump_*`, `_pty_master_fd`, `_response_read_fd`, `_get_slave_fd` exports |
+| Restoration snapshot / parse progress (`id=embedded-restoration-snapshot`, `id=termio-output-parsed-bytes`) | `terminal/restoration.zig` (also holds the bodies of the two screen dumps) and its line in `terminal/main.zig`; `ghostty_surface_restoration_snapshot`, `ghostty_surface_parsed_bytes` and `ghostty_surface_restoration_s` in `ghostty.h`; `Termio.output_parsed_bytes`, counted in `processOutput` for the tmux control prefix and in `processOutputLocked` while the renderer mutex is held. The app saves the snapshot instead of mirroring VT state, and must never go back to sending queries through the output stream: inside tmux control mode they land in the control channel. `restoration.zig` `replayable()` lists the modes a replay must not set; classify any new upstream mode with a side effect there. The replay sets a pending wrap with the fork-private `restore_pending_wrap` stream action (`id=restore-pending-wrap`: the last field and key of `stream.zig` `Action`, sent as `CSI ? 7502 h`/`l` from the unknown-mode branch of SM and RM, and handled in `vt` of both `termio/stream_handler.zig` and `terminal/stream_terminal.zig`); without it a restored cursor loses its wrap, since no standard sequence sets one away from the right margin. It is deliberately not a mode: `ModePacked` is mirrored bit for bit by upstream's binary snapshot format. `ghostty_surface_scrollback_capture` is the primary-only variant of the snapshot export. Cell links are replayed as OSC 8 by upstream's VT formatter (since the 2026-12 sync; the fork's `vt_hyperlinks` option it replaced is gone), so `formatter.zig` carries no fork change |
+| Snapshot restore (`id=embedded-snapshot-restore`) | Puts a terminal sent in upstream's binary snapshot format (`terminal/snapshot`) straight into a surface as its bytes arrive, for an app that is sent terminals in that format (a multiplexer server's panes). Three fork files and no change to upstream's: `terminal/snapshot_feed.zig` (`Feeder`, exported as `terminal.SnapshotFeeder`) takes the stream in pieces of any size and runs upstream's `snapshot.Decoder` only when a whole step is buffered, which it finds by trying the step on a copy of the decoder against a throwaway terminal with a reader that notes running short; `Surface_snapshot.zig` (`Surface.snapshot_restore`) swaps the decoded terminal into the surface under the renderer and tmux mutexes, keeps what is local (colors, cursor defaults, scrollback and image limits), ends a running search first because its thread holds pins into the old terminal, resets the parser and replays the snapshot's CONTINUATION, then applies history a page at a time; `embedded.zig` and `ghostty.h` carry `ghostty_snapshot_restore_new/_feed/_discard/_free`, `ghostty_surface_apply_snapshot` and `ghostty_surface_terminal_grid`. The restore is made for its surface so images are decoded within that surface's image limit (trimming afterwards evicts more than it should), and an apply forced onto another grid resizes the snapshot to the surface, never the other way. A snapshot that can't be decoded is skipped by its record framing so the output after it still shows. The format is version 1 with no compatibility promise yet, so after a sync rerun `zig build test -Dtest-filter="snapshot feed"`: it decodes a stream captured from a real server (`terminal/testdata/rex-terminal-stream-v1.bin`) and compares every way of cutting a stream against upstream's one-shot decode, which is what catches a change in how far the decoder reads ahead. The older `ghostty_snapshot_replay` (decode, then replay as VT bytes) is gone |
 | Content-change events | `Surface.queueContentChanged`, `action.surface_content_changed` |
+| Non-visual output (`id=nonvisual-output`) | `stream.zig` `Action.isVisual` lists the actions that only message the app (title, pwd, progress, notification); a new upstream action counts as visual unless it is added there. `termio/stream_handler.zig` and `terminal/stream_terminal.zig` set `visual_output` in `vt`. `Termio.processOutputLocked` queues the render, the cursor blink reset and the content edge after the parse and only when the flag is set; upstream queues the render first, on every read. `viewer.zig` `flushAllDeferredPanes` wakes a tmux pane only when its flush was more than staged output (`paneFlushIsOutputOnly`) or the pane handler's flag is set, and `panePostApply` no longer wakes. `wakePane` clears the flag, so every wake path resets it. A flush that only changed the title posts `PaneOscEvent.retitled`, which `Tmux.postOscEvent` turns into the content edge without a renderer wake: the app refreshes pane titles from that edge |
 
 Two more invariants worth re-checking by hand, because nothing catches them:
 

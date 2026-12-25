@@ -55,7 +55,7 @@ pub const TmuxDebugSnapshot = extern struct {
     abi_version: u32,
 
     // --- liveness / state (booleans are 0/1) ---
-    /// 0 none, 1 startup, 2 resync, 3 command_queue, 4 defunct.
+    /// 0 none, 1 startup, 2 resync, 3 command_queue, 4 defunct, 5 awaiting a client.
     viewer_state: u8,
     /// 0 inactive(unhooked), 1 idle, 2 notification, 3 block, 4 broken.
     parser_state: u8,
@@ -342,6 +342,11 @@ pub const StreamHandler = struct {
     /// to wake up the termio thread.
     termio_messaged: bool = false,
 
+    /// ROOTSHELL (id=nonvisual-output): set when a parsed action can change
+    /// what is drawn. Termio clears it per chunk, so output that only sets
+    /// the title (a spinner in the tab) never redraws the terminal.
+    visual_output: bool = false,
+
     /// ROOTSHELL-TMUX (id=streamhandler-unlocked-io): true while the current
     /// thread is executing handler/viewer code while HOLDING
     /// `Termio.tmux_mutex` (with or without the renderer mutex). While set,
@@ -400,6 +405,17 @@ pub const StreamHandler = struct {
     tmux_post_exit_drain: if (tmux_enabled) ?terminal.tmux.ExitDrain else void =
         if (tmux_enabled) null else {},
 
+    /// What the new connection printed while no tmux client had announced
+    /// itself. If none ever does, it is a shell's banner and prompt, painted
+    /// once control mode ends. Bounded: an overflow keeps the newest output.
+    /// ROOTSHELL-TMUX (id=streamhandler-shell-output)
+    tmux_shell_output: std.ArrayList(u8) = .empty,
+
+    /// Changes whenever another tmux client, or none, is on the other end, and
+    /// again once a new one listed its windows, so nothing meant for the ids of
+    /// the old ones gets through. ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+    tmux_client_generation: u32 = 0,
+
     /// This is set to true when we've seen a title escape sequence. We use
     /// this to determine if we need to default the window title.
     seen_title: bool = false,
@@ -408,12 +424,14 @@ pub const StreamHandler = struct {
 
     /// True if we have tmux control mode built in.
     pub const tmux_enabled = terminal.options.tmux_control_mode;
+    const tmux_shell_output_max = 256 * 1024;
 
     pub fn deinit(self: *StreamHandler) void {
         self.apc.deinit();
         self.dcs.deinit();
         self.kittyClipboardWriteAbort();
         self.kitty_clipboard_grants.deinit(self.alloc);
+        self.tmux_shell_output.deinit(self.alloc);
         if (comptime tmux_enabled) tmux: { // ROOTSHELL-TMUX (id=streamhandler-deinit-viewer): tear down viewer on handler deinit
             const viewer = self.tmux_viewer orelse break :tmux;
             viewer.deinit();
@@ -427,7 +445,21 @@ pub const StreamHandler = struct {
     /// isn't guaranteed to happen immediately but it will happen as soon as
     /// practical.
     pub inline fn queueRender(self: *StreamHandler) !void {
-        try self.renderer_wakeup.notify();
+        // ROOTSHELL-COALESCE: the renderer already knows output is pending.
+        // The bench's no_coalesce switch restores a wake per read.
+        const pending = &self.renderer_state.output_wake_pending;
+        if (renderer.perf.flags().no_coalesce) {
+            pending.store(false, .release);
+            return self.renderer_wakeup.notify();
+        }
+        if (pending.swap(true, .acq_rel)) {
+            _ = self.renderer_state.output_wakes_suppressed.fetchAdd(1, .monotonic);
+            return;
+        }
+        self.renderer_wakeup.notify() catch |err| {
+            pending.store(false, .release);
+            return err;
+        };
     }
 
     /// Background for OSC 11 replies: a program's OSC 11 override, then
@@ -499,9 +531,10 @@ pub const StreamHandler = struct {
         self.terminal.setDefaultCursorBlink(config.cursor_blink);
         self.terminal.setDefaultXtChecksum(config.xt_checksum_extension);
 
-        // The config could have changed any of our colors so update mode 2031.
-        // (suppress-gateway + mode check live inside sendColorSchemeReport)
-        self.sendColorSchemeReport(false);
+        // The config could have changed any of our colors, but the mode
+        // 2031 report is sent by Termio.changeConfig. This runs on the io
+        // thread, which is the only reader of the termio mailbox, so
+        // sending to it here would deadlock if the mailbox were full.
     }
 
     /// ROOTSHELL-TMUX (id=streamhandler-parse-liveness): whether an
@@ -613,8 +646,9 @@ pub const StreamHandler = struct {
             .clipboard_write => |v| v.req.deinit(),
             .pwd_change => |req| req.deinit(),
             .program_status => |status| status.destroy(),
-            .tmux_write_command => |req| req.deinit(),
-            else => {},
+            .tmux_write_command => |v| v.req.deinit(),
+            // Whatever else owns memory (Kitty clipboard requests).
+            else => msg.deinit(),
         }
     }
 
@@ -774,6 +808,7 @@ pub const StreamHandler = struct {
         self.alloc.destroy(viewer);
         self.tmux_viewer = null;
         self.tmux_active_flag.store(false, .monotonic); // ROOTSHELL-TMUX (id=streamhandler-tmux-active-flag)
+        self.tmux_shell_output.clearAndFree(self.alloc); // ROOTSHELL-TMUX (id=streamhandler-shell-output)
     }
 
     inline fn messageWriter(self: *StreamHandler, msg: termio.Message) void {
@@ -881,7 +916,7 @@ pub const StreamHandler = struct {
         if (!m.enabled.load(.monotonic)) return;
         _ = m.read_done_bytes.fetchAdd(len, .monotonic);
         m.read_done_ms.store(nowMs(), .monotonic);
-        m.read_site.store(@intFromEnum(TmuxReadSite.idle), .monotonic);
+        m.read_site.store(@backingInt(TmuxReadSite.idle), .monotonic);
         m.read_site_pane.store(0, .monotonic);
     }
 
@@ -893,12 +928,12 @@ pub const StreamHandler = struct {
         if (comptime !tmux_enabled) return;
         const m = &self.tmux_debug;
         if (!m.enabled.load(.monotonic)) return;
-        m.read_site.store(@intFromEnum(site), .monotonic);
+        m.read_site.store(@backingInt(site), .monotonic);
         m.read_site_pane.store(pane_id, .monotonic);
     }
 
     // ROOTSHELL-TMUX (id=streamhandler-suppress-gateway-reports): iTerm2-style report suppression while this surface is the tmux control-mode gateway.
-    inline fn suppressPtyReportForTmuxGateway(
+    pub inline fn suppressPtyReportForTmuxGateway(
         self: *StreamHandler,
         comptime label: []const u8,
     ) bool {
@@ -998,9 +1033,23 @@ pub const StreamHandler = struct {
         comptime action: Stream.Action.Tag,
         value: Stream.Action.Value(action),
     ) void {
-        self.vtFallible(action, value) catch |err| {
-            log.warn("error handling VT action action={} err={}", .{ action, err });
-        };
+        // ROOTSHELL (id=nonvisual-output)
+        if (comptime Stream.Action.isVisual(action)) self.visual_output = true;
+        self.vtFallible(action, value) catch |err| vtFailed(action, err);
+    }
+
+    /// The stream's hook for runs it knows are printable ASCII.
+    pub fn vtPrintAscii(self: *StreamHandler, bytes: []const u8) void {
+        // ROOTSHELL (id=nonvisual-output): this hook bypasses `vt`.
+        self.visual_output = true;
+        self.terminal.printSliceAscii(bytes) catch |err| vtFailed(.print_slice, err);
+    }
+
+    /// This is noinline to keep failure handling and logging out of the
+    /// hot VT action path.
+    noinline fn vtFailed(action: Stream.Action.Tag, err: anyerror) void {
+        @branchHint(.cold);
+        log.warn("error handling VT action action={} err={}", .{ action, err });
     }
 
     inline fn vtFallible(
@@ -1012,7 +1061,7 @@ pub const StreamHandler = struct {
         // which indicates that the most common actions are:
         //
         // 1. print
-        // 2. set_attribute
+        // 2. set_attributes
         // 3. carriage_return
         // 4. line_feed
         // 5. cursor_pos
@@ -1053,16 +1102,10 @@ pub const StreamHandler = struct {
                 @branchHint(.likely);
                 self.terminal.setCursorPos(value.row, value.col);
             },
-            .cursor_col => self.terminal.setCursorPos(self.terminal.screens.active.cursor.y + 1, value.value),
-            .cursor_row => self.terminal.setCursorPos(value.value, self.terminal.screens.active.cursor.x + 1),
-            .cursor_col_relative => self.terminal.setCursorPos(
-                self.terminal.screens.active.cursor.y + 1,
-                self.terminal.screens.active.cursor.x + 1 +| value.value,
-            ),
-            .cursor_row_relative => self.terminal.setCursorPos(
-                self.terminal.screens.active.cursor.y + 1 +| value.value,
-                self.terminal.screens.active.cursor.x + 1,
-            ),
+            .cursor_col => self.terminal.setCursorCol(value.value),
+            .cursor_row => self.terminal.setCursorRow(value.value),
+            .cursor_col_relative => self.terminal.cursorColRelative(value.value),
+            .cursor_row_relative => self.terminal.cursorRowRelative(value.value),
             .cursor_style => self.terminal.setCursorStyle(value),
             .erase_display_below => self.terminal.eraseDisplay(.below, value),
             .erase_display_above => self.terminal.eraseDisplay(.above, value),
@@ -1082,6 +1125,8 @@ pub const StreamHandler = struct {
             .erase_chars => self.terminal.eraseChars(value),
             .insert_lines => self.terminal.insertLines(value),
             .insert_blanks => self.terminal.insertBlanks(value),
+            .insert_columns => self.terminal.insertColumns(value),
+            .delete_columns => self.terminal.deleteColumns(value),
             .delete_lines => self.terminal.deleteLines(value),
             .scroll_up => try self.terminal.scrollUp(value),
             .scroll_down => self.terminal.scrollDown(value),
@@ -1092,7 +1137,10 @@ pub const StreamHandler = struct {
             .index => try self.index(),
             .next_line => try self.nextLine(),
             .reverse_index => try self.reverseIndex(),
+            .back_index => self.terminal.backIndex(),
+            .forward_index => self.terminal.forwardIndex(),
             .full_reset => try self.fullReset(),
+            .soft_reset => self.terminal.softReset(),
             .set_mode => try self.setMode(value.mode, true),
             .reset_mode => try self.setMode(value.mode, false),
             .save_mode => self.terminal.modes.save(value.mode),
@@ -1129,8 +1177,9 @@ pub const StreamHandler = struct {
             .resize_window => self.surfaceMessageWriter(.{ .resize_window = value }),
             .xtversion => try self.reportXtversion(),
             .device_attributes => try self.deviceAttributes(value),
-            .device_status => try self.deviceStatusReport(value.request),
+            .device_status => try self.deviceStatusReport(value),
             .kitty_keyboard_query => try self.queryKittyKeyboard(),
+            .modify_key_query => try self.queryModifyOtherKeys(),
             .kitty_keyboard_push => {
                 log.debug("pushing kitty keyboard mode: {}", .{value.flags});
                 self.terminal.screens.active.kitty_keyboard.push(value.flags);
@@ -1163,29 +1212,20 @@ pub const StreamHandler = struct {
             .start_hyperlink => try self.startHyperlink(value.uri, value.id),
             .clipboard_contents => try self.clipboardContents(value.kind, value.data),
             .iterm2_image => self.terminal.iterm2Image(self.alloc, value),
+            // ROOTSHELL (id=restore-pending-wrap): see stream.zig.
+            .restore_pending_wrap => self.terminal.screens.active.cursor.pending_wrap = value,
             .semantic_prompt => try self.semanticPrompt(value),
             .mouse_shape => try self.setMouseShape(value),
             .mouse_shape_reset => try self.setMouseShape(
                 if (self.terminal.flags.mouse_event != .none) .default else .text,
             ),
             .configure_charset => self.configureCharset(value.slot, value.charset),
-            .set_attribute => {
+            .set_attributes => {
                 @branchHint(.likely);
-                switch (value) {
-                    .unknown => |unk| {
-                        // We optimize for the happy path scenario here, since
-                        // unknown/invalid SGRs aren't that common in the wild.
-                        @branchHint(.unlikely);
-                        log.warn("unimplemented or unknown SGR attribute: {any}", .{unk});
-                    },
-                    else => {
-                        @branchHint(.likely);
-                        self.terminal.setAttribute(value) catch |err| {
-                            @branchHint(.cold);
-                            log.warn("error setting attribute {}: {}", .{ value, err });
-                        };
-                    },
-                }
+                self.terminal.setAttributes(value.parser()) catch |err| {
+                    @branchHint(.cold);
+                    log.warn("error setting attributes: {}", .{err});
+                };
             },
             .dcs_hook => try self.dcsHook(value),
             .dcs_put => try self.dcsPut(value),
@@ -1269,7 +1309,12 @@ pub const StreamHandler = struct {
     /// point, not here). `cmd` is copied. ROOTSHELL-TMUX
     /// (id=streamhandler-write-tracked-command)
     fn writeTrackedTmuxCommand(self: *StreamHandler, cmd: []const u8) bool {
-        const copy = self.alloc.dupe(u8, cmd) catch {
+        const write: *termio.Message.TmuxWrite = termio.Message.TmuxWrite.create(
+            self.alloc,
+            cmd,
+            self.tmux_client_generation,
+            true,
+        ) catch {
             log.warn("failed to dupe tracked tmux command", .{});
             return false;
         };
@@ -1277,10 +1322,31 @@ pub const StreamHandler = struct {
         // so the caller rolls back command_in_flight — otherwise the viewer
         // waits forever for a %begin/%end that can never come.
         // ROOTSHELL-TMUX (id=streamhandler-unlocked-io)
-        return self.messageWriterChecked(.{ .tmux_track_command = .{
-            .alloc = self.alloc,
-            .data = copy,
-        } });
+        return self.messageWriterChecked(.{ .tmux_track_command = write });
+    }
+
+    /// A resync probe, bound to the current client like any other command.
+    /// ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+    fn tmuxProbeMessage(self: *StreamHandler, probe: []const u8) Allocator.Error!termio.Message {
+        return .{ .tmux_track_command = try .create(
+            self.alloc,
+            probe,
+            self.tmux_client_generation,
+            false,
+        ) };
+    }
+
+    /// Called on the IO thread right before a write: false when the client it
+    /// was meant for is gone. ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+    pub fn tmuxBeginWrite(self: *StreamHandler, write: *const termio.Message.TmuxWrite) bool {
+        if (comptime !tmux_enabled) return false;
+        if (self.tmux_viewer == null or !self.tmuxIsCurrentClient(write.generation)) return false;
+        if (write.tracked) self.recordTmuxTrackedSend();
+        return true;
+    }
+
+    fn tmuxIsCurrentClient(self: *const StreamHandler, generation: u32) bool {
+        return generation == self.tmux_client_generation;
     }
 
     /// Record (on the IO thread, at the drain/write point) that a tracked tmux
@@ -1419,7 +1485,7 @@ pub const StreamHandler = struct {
                 };
                 m.parser_state.store(code, .monotonic);
                 m.parser_tolerant.store(p.tolerant, .monotonic);
-                m.parser_last_error.store(@intFromEnum(p.last_error), .monotonic);
+                m.parser_last_error.store(@backingInt(p.last_error), .monotonic);
                 // The buffer is deinited while broken; never read it then.
                 const blen: u32 = if (p.state != .broken)
                     @intCast(@min(p.buffer.written().len, std.math.maxInt(u32)))
@@ -1445,13 +1511,13 @@ pub const StreamHandler = struct {
         if (self.tmux_viewer) |viewer| {
             const vcode: u8 = switch (viewer.state) {
                 .startup => 1,
-                .resync => 2,
+                .resync => if (viewer.awaiting_client) 5 else 2,
                 .command_queue => 3,
                 .defunct => 4,
             };
             m.viewer_state.store(vcode, .monotonic);
             m.command_in_flight.store(viewer.command_in_flight, .monotonic);
-            m.viewer_last_error.store(@intFromEnum(viewer.last_error), .monotonic);
+            m.viewer_last_error.store(@backingInt(viewer.last_error), .monotonic);
             m.session_id.store(@intCast(@min(viewer.session_id, std.math.maxInt(u32))), .monotonic);
 
             const qd: u32 = @intCast(@min(viewer.command_queue.len(), std.math.maxInt(u32)));
@@ -1482,6 +1548,7 @@ pub const StreamHandler = struct {
                     .enable_pause => 12,
                     .user_query => 13,
                     .pane_snapshot => 14,
+                    .subscribe_layouts => 15, // ROOTSHELL-TMUX (id=tmux-floating-panes)
                 } else 0
             else
                 0;
@@ -1509,7 +1576,8 @@ pub const StreamHandler = struct {
 
             if (m.viewer_created_ms.load(.monotonic) == 0)
                 m.viewer_created_ms.store(now, .monotonic);
-            if (viewer.isResyncing()) {
+            // Waiting for a client is not a resync that got stuck.
+            if (viewer.isResyncing() and !viewer.awaiting_client) {
                 if (m.resync_started_ms.load(.monotonic) == 0)
                     m.resync_started_ms.store(now, .monotonic);
             } else {
@@ -1669,11 +1737,11 @@ pub const StreamHandler = struct {
     pub fn tmuxResumeResendProbe(self: *StreamHandler) void {
         if (comptime !tmux_enabled) return;
         const viewer = self.tmux_viewer orelse return;
-        if (!viewer.isResyncing()) return;
+        // Without a client the probe would be typed into a login shell.
+        if (!viewer.isResyncing() or viewer.awaiting_client) return;
         var probe_buf: ResyncProbeBuf = undefined;
         var nonce: ProbeNonce = undefined;
-        const queued = self.messageWriterChecked(termio.Message.writeReq(
-            self.alloc,
+        const queued = self.messageWriterChecked(self.tmuxProbeMessage(
             buildResyncProbe(&probe_buf, &nonce),
         ) catch return);
         // Count the probe ONLY if it was actually queued. On the unlocked-IO path
@@ -1715,8 +1783,7 @@ pub const StreamHandler = struct {
         log.warn("tmux control desync/data-loss detected; forcing live re-resync", .{});
         var probe_buf: ResyncProbeBuf = undefined;
         var nonce: ProbeNonce = undefined;
-        const probe_msg = termio.Message.writeReq(
-            self.alloc,
+        const probe_msg = self.tmuxProbeMessage(
             buildResyncProbe(&probe_buf, &nonce),
         ) catch |err| {
             log.warn("failed to allocate tmux resync probe message: {}; forcing control-mode exit", .{err});
@@ -1779,8 +1846,7 @@ pub const StreamHandler = struct {
         log.warn("tmux output discard detected; forcing full surface reset + recapture", .{});
         var probe_buf: ResyncProbeBuf = undefined;
         var nonce: ProbeNonce = undefined;
-        const probe_msg = termio.Message.writeReq(
-            self.alloc,
+        const probe_msg = self.tmuxProbeMessage(
             buildResyncProbe(&probe_buf, &nonce),
         ) catch |err| {
             log.warn("failed to allocate tmux reset probe message: {}; forcing control-mode exit", .{err});
@@ -1813,6 +1879,65 @@ pub const StreamHandler = struct {
         }
     }
 
+    /// The transport under this gateway dropped. Its `tmux -CC` client is gone,
+    /// so forget the conversation and wait for the next client's preamble
+    /// without writing anything. ROOTSHELL-TMUX (id=streamhandler-new-client)
+    pub fn tmuxLinkLost(self: *StreamHandler) void {
+        if (comptime !tmux_enabled) return;
+        const viewer = self.tmux_viewer orelse return;
+        self.failPendingTmuxQueries(viewer);
+        self.tmux_client_generation +%= 1;
+        viewer.restartForNewClient(true);
+        self.dcs.tmuxRealign();
+        self.tmux_shell_output.clearRetainingCapacity();
+        self.refreshTmuxDebug();
+    }
+
+    /// A new `tmux -CC` client printed its preamble into the hooked stream. It
+    /// is reading by now, so probe it and rebuild. ROOTSHELL-TMUX
+    /// (id=streamhandler-new-client)
+    fn tmuxNewClient(self: *StreamHandler) void {
+        const viewer = self.tmux_viewer orelse return;
+        log.info("new tmux client on a live gateway; rebuilding", .{});
+        self.failPendingTmuxQueries(viewer);
+        self.tmux_client_generation +%= 1;
+        viewer.restartForNewClient(false);
+        self.tmux_shell_output.clearAndFree(self.alloc);
+        self.tmuxResumeResendProbe();
+        self.refreshTmuxDebug();
+    }
+
+    /// ROOTSHELL-TMUX (id=streamhandler-shell-output)
+    fn tmuxHoldShellOutput(self: *StreamHandler, bytes: []const u8) void {
+        const viewer = self.tmux_viewer orelse return;
+        if (!viewer.awaiting_client) return;
+        const held = &self.tmux_shell_output;
+        if (held.items.len + bytes.len > tmux_shell_output_max) held.clearRetainingCapacity();
+        held.appendSlice(self.alloc, bytes) catch {};
+    }
+
+    /// The caller owns the result. ROOTSHELL-TMUX (id=streamhandler-shell-output)
+    pub fn tmuxTakeShellOutput(self: *StreamHandler) std.ArrayList(u8) {
+        defer self.tmux_shell_output = .empty;
+        return self.tmux_shell_output;
+    }
+
+    /// ROOTSHELL-TMUX (id=streamhandler-new-client)
+    pub fn tmuxAwaitingClient(self: *const StreamHandler) bool {
+        if (comptime !tmux_enabled) return false;
+        const viewer = self.tmux_viewer orelse return false;
+        return viewer.awaiting_client;
+    }
+
+    /// Whether pane input still has its reader: not once control mode ended (a
+    /// shell is reading), nor before a new client listed its windows, nor for
+    /// input from before that. ROOTSHELL-TMUX (id=streamhandler-new-client)
+    pub fn tmuxAcceptsInput(self: *const StreamHandler, write: *const termio.Message.TmuxWrite) bool {
+        if (comptime !tmux_enabled) return false;
+        const viewer = self.tmux_viewer orelse return false;
+        return !viewer.input_suspended and self.tmuxIsCurrentClient(write.generation);
+    }
+
     /// After feeding control-mode bytes, consume the parser's recover edge and
     /// drive a live re-resync if it was raised (a stray byte, a run of mismatched
     /// block terminators, or a runaway block — all signatures of mid-stream data
@@ -1820,6 +1945,8 @@ pub const StreamHandler = struct {
     /// ROOTSHELL-TMUX (id=streamhandler-force-resync)
     inline fn tmuxMaybeRecover(self: *StreamHandler) void {
         if (comptime !tmux_enabled) return;
+        // ROOTSHELL-TMUX (id=streamhandler-new-client)
+        if (self.dcs.tmuxTakeNewClient()) return self.tmuxNewClient();
         // Detach beats recover: the echo is positive proof the remote is a
         // plain shell, so a re-resync would only type another command into it.
         // ROOTSHELL-TMUX (id=streamhandler-detach-echo)
@@ -1901,7 +2028,7 @@ pub const StreamHandler = struct {
     pub fn tmuxDetach(self: *StreamHandler) void { // ROOTSHELL-TMUX (id=streamhandler-detach)
         if (comptime !tmux_enabled) return;
         const viewer = self.tmux_viewer orelse return;
-        viewer.queueUserCommand("detach-client\n") catch |err| {
+        viewer.requestDetach() catch |err| {
             log.warn("failed to queue tmux detach err={}", .{err});
             return;
         };
@@ -1927,8 +2054,11 @@ pub const StreamHandler = struct {
         // attached, so the transport may deliver a swallowed control backlog
         // plus (after our best-effort detach-client) a real `%exit` + ST.
         // Discard up to that boundary instead of painting raw protocol bytes
-        // into the revealed shell. ROOTSHELL-TMUX (id=streamhandler-post-exit-drain)
-        self.tmux_post_exit_drain = terminal.tmux.ExitDrain.init(nowMs());
+        // into the revealed shell. Without a client there is no backlog, only
+        // the shell's own output. ROOTSHELL-TMUX (id=streamhandler-post-exit-drain)
+        if (!self.tmux_viewer.?.awaiting_client) {
+            self.tmux_post_exit_drain = terminal.tmux.ExitDrain.init(nowMs());
+        }
         // Emits the empty-topology snapshot (the app prunes via the reconcile
         // path) and frees the viewer + clears the active flag.
         self.tmuxTeardownViewer();
@@ -1998,41 +2128,31 @@ pub const StreamHandler = struct {
     /// (resize-pane / select-pane / select-window) through the viewer's command
     /// queue, so its %begin/%end response is tracked and consumed in order
     /// rather than injected as a stray block that desyncs the capture-pane FIFO.
-    /// `cmd` includes its trailing newline and is copied by the viewer.
-    pub fn tmuxQueuePaneCommand(self: *StreamHandler, cmd: []const u8) void { // ROOTSHELL-TMUX (id=streamhandler-pane-command)
+    /// Its data includes the trailing newline and is copied by the viewer.
+    pub fn tmuxQueuePaneCommand(self: *StreamHandler, write: *const termio.Message.TmuxWrite) void { // ROOTSHELL-TMUX (id=streamhandler-pane-command)
         if (comptime !tmux_enabled) return;
         const viewer = self.tmux_viewer orelse {
-            // The appearance relay is an internal message for Viewer, not tmux
-            // syntax. A child update may race viewer teardown; drop it here
-            // rather than writing an invalid command whose untracked %error
-            // would corrupt control-response accounting.
-            if (isPaneColorSchemeRelay(cmd)) return;
-            // No viewer (should not happen for a pane relay): write directly so
-            // the command still reaches tmux rather than being silently lost.
-            self.messageWriter(termio.Message.writeReq(self.alloc, cmd) catch return);
+            // Control mode ended before the app heard of it: a shell is
+            // reading now, and it must not be handed tmux commands.
+            log.debug("dropping tmux pane command without a viewer", .{});
             return;
         };
+        // While suspended the viewer only notes which window to recover first.
+        // ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+        if (!viewer.input_suspended and !self.tmuxIsCurrentClient(write.generation)) return;
         // queueRelayedPaneCommand forwards select-pane/select-window verbatim,
         // but rewrites a `resize-pane` for a single-pane window into a
         // `refresh-client -C` (client size) — tmux won't reflow a sole pane via
         // resize-pane. This keeps the resize path in the core layer using the
         // pane's own (cell/font/inset-aware) grid, so the apprt never computes
         // tmux geometry.
-        viewer.queueRelayedPaneCommand(cmd) catch |err| {
+        viewer.queueRelayedPaneCommand(write.data) catch |err| {
             log.warn("failed to queue tmux pane command err={}", .{err});
             return;
         };
         // Flush now in case the queue was idle, so a pane resize/select takes
         // effect without waiting for the next inbound notification.
         self.pumpTmuxCommandQueue(viewer);
-    }
-
-    fn isPaneColorSchemeRelay(cmd: []const u8) bool {
-        return std.mem.startsWith(
-            u8,
-            std.mem.trimStart(u8, cmd, " \t\r\n"),
-            "rootshell-report-color-scheme ",
-        );
     }
 
     /// Route an app-issued query command (session dashboard: list-sessions,
@@ -2043,13 +2163,18 @@ pub const StreamHandler = struct {
     /// response is posted immediately so the app-side continuation fails
     /// fast instead of waiting out its timeout. ROOTSHELL-TMUX
     /// (id=streamhandler-query-command)
-    pub fn tmuxQueueQueryCommand(self: *StreamHandler, cmd: []const u8, tag: u32) void {
+    pub fn tmuxQueueQueryCommand(self: *StreamHandler, query: *const termio.Message.TmuxQueryCommand) void {
         if (comptime !tmux_enabled) return;
+        const tag = query.tag;
         const viewer = self.tmux_viewer orelse {
             self.postTmuxQueryError(tag);
             return;
         };
-        viewer.queueUserQuery(cmd, tag) catch |err| {
+        // Its ids may mean something else to the next client's server.
+        // ROOTSHELL-TMUX (id=viewer-new-client)
+        if (viewer.input_suspended or !self.tmuxIsCurrentClient(query.generation))
+            return self.postTmuxQueryError(tag);
+        viewer.queueUserQuery(query.data, tag) catch |err| {
             log.warn("failed to queue tmux query command err={}", .{err});
             self.postTmuxQueryError(tag);
             return;
@@ -2116,6 +2241,7 @@ pub const StreamHandler = struct {
                 _ = self.tmux_debug.tmux_put_bytes.fetchAdd(1, .monotonic);
             }
         }
+        if (comptime tmux_enabled) self.tmuxHoldShellOutput(&.{byte});
         const maybe = self.dcs.put(byte);
         if (comptime tmux_enabled) self.tmuxMaybeRecover(); // ROOTSHELL-TMUX (id=streamhandler-force-resync)
         var cmd = maybe orelse return;
@@ -2134,6 +2260,7 @@ pub const StreamHandler = struct {
         if (comptime !tmux_enabled) return 0;
         const consumed = self.dcs.putSlice(bytes);
         if (consumed == 0) return 0;
+        self.tmuxHoldShellOutput(bytes[0..consumed]);
         if (self.tmux_debug.enabled.load(.monotonic)) {
             _ = self.tmux_debug.tmux_put_bytes.fetchAdd(consumed, .monotonic);
         }
@@ -2222,6 +2349,7 @@ pub const StreamHandler = struct {
                         viewer.default_cursor_style = self.terminal.cursor.default_style;
                         viewer.default_cursor_blink = self.terminal.cursor.default_blink;
                         self.tmux_viewer = viewer;
+                        self.tmux_client_generation +%= 1;
                         self.tmux_active_flag.store(true, .monotonic); // ROOTSHELL-TMUX (id=streamhandler-tmux-active-flag)
                         // Warm the debug mirror for this gateway's lifetime so a
                         // snapshot taken after a hang (logging enabled late) is
@@ -2272,8 +2400,7 @@ pub const StreamHandler = struct {
                             // (id=streamhandler-detach-echo)
                             var probe_buf: ResyncProbeBuf = undefined;
                             var probe_nonce: ProbeNonce = undefined;
-                            const probe_queued = self.messageWriterChecked(termio.Message.writeReq(
-                                self.alloc,
+                            const probe_queued = self.messageWriterChecked(self.tmuxProbeMessage(
                                 buildResyncProbe(&probe_buf, &probe_nonce),
                             ) catch break :tmux);
                             // Count only if actually queued: sendBounded can drop
@@ -2401,7 +2528,13 @@ pub const StreamHandler = struct {
                 // memory — so we defer it to just after the loop.
                 var viewer_defunct = false;
                 var viewer_recover = false;
-                for (viewer.next(.{ .tmux = tmux })) |action| {
+                const was_suspended = viewer.input_suspended;
+                const actions = viewer.next(.{ .tmux = tmux });
+                // ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+                if (was_suspended and !viewer.input_suspended) {
+                    self.tmux_client_generation +%= 1;
+                }
+                for (actions) |action| {
                     // `{f}` would dump payloads (window topology, raw command
                     // bytes, server message text); log only the variant name.
                     log.debug("tmux viewer action={s}", .{@tagName(action)});
@@ -2483,6 +2616,7 @@ pub const StreamHandler = struct {
                                 log.warn("failed to snapshot tmux topology: {}", .{err});
                                 continue;
                             };
+                            snapshot.client_generation = self.tmux_client_generation;
                             self.surfaceMessageWriter(.{ .tmux_topology_changed = snapshot });
                         },
 
@@ -2617,6 +2751,7 @@ pub const StreamHandler = struct {
                                 .clipboard_type = clipboard_type,
                             } });
                         },
+
                     }
                 }
 
@@ -3025,32 +3160,78 @@ pub const StreamHandler = struct {
         }
     }
 
+    /// The cursor position for a CPR/DECXCPR report, honoring origin mode
+    /// (relative to the scrolling region when DECOM is set).
+    fn cursorReportPos(self: *StreamHandler) struct { x: usize, y: usize } {
+        return if (self.terminal.modes.get(.origin)) .{
+            .x = self.terminal.screens.active.cursor.x -| self.terminal.scrolling_region.left,
+            .y = self.terminal.screens.active.cursor.y -| self.terminal.scrolling_region.top,
+        } else .{
+            .x = self.terminal.screens.active.cursor.x,
+            .y = self.terminal.screens.active.cursor.y,
+        };
+    }
+
     pub fn deviceStatusReport(
         self: *StreamHandler,
-        req: terminal.device_status.Request,
+        value: terminal.StreamAction.DeviceStatus,
     ) !void {
         // ROOTSHELL-TMUX (id=streamhandler-suppress-gateway-reports): drop report-generating replies on the tmux gateway.
         if (self.suppressPtyReportForTmuxGateway("device status")) return;
-        switch (req) {
+        switch (value.request) {
             .operating_status => self.messageWriter(.{ .write_stable = "\x1B[0n" }),
 
+            .printer_status,
+            .udk_status,
+            .locator_status,
+            .locator_type,
+            .macro_space,
+            .data_integrity,
+            .multiple_sessions,
+            => self.messageWriter(.{
+                .write_stable = terminal.device_status.fixedReport(value.request).?,
+            }),
+
+            .keyboard_status => {
+                var msg: termio.Message = .{ .write_small = .{} };
+                var writer: std.Io.Writer = .fixed(&msg.write_small.data);
+                // The level we report in deviceAttributes.
+                try terminal.device_status.encodeKeyboardReport(&writer, .vt220);
+                msg.write_small.len = @intCast(writer.end);
+                self.messageWriter(msg);
+            },
+
+            .memory_checksum => {
+                var msg: termio.Message = .{ .write_small = .{} };
+                var writer: std.Io.Writer = .fixed(&msg.write_small.data);
+                try terminal.device_status.encodeMemoryChecksumReport(&writer, value.id);
+                msg.write_small.len = @intCast(writer.end);
+                self.messageWriter(msg);
+            },
+
             .cursor_position => {
-                const pos: struct {
-                    x: usize,
-                    y: usize,
-                } = if (self.terminal.modes.get(.origin)) .{
-                    .x = self.terminal.screens.active.cursor.x -| self.terminal.scrolling_region.left,
-                    .y = self.terminal.screens.active.cursor.y -| self.terminal.scrolling_region.top,
-                } else .{
-                    .x = self.terminal.screens.active.cursor.x,
-                    .y = self.terminal.screens.active.cursor.y,
-                };
+                const pos = self.cursorReportPos();
 
                 // Response always is at least 4 chars, so this leaves the
                 // remainder for the row/column as base-10 numbers. This
                 // will support a very large terminal.
                 var msg: termio.Message = .{ .write_small = .{} };
-                const resp = try std.fmt.bufPrint(&msg.write_small.data, "\x1B[{};{}R", .{
+                const resp = try std.mem.print(&msg.write_small.data, "\x1B[{};{}R", .{
+                    pos.y + 1,
+                    pos.x + 1,
+                });
+                msg.write_small.len = @intCast(resp.len);
+
+                self.messageWriter(msg);
+            },
+
+            // DECXCPR: extended cursor position adds a page number. Ghostty has
+            // no page memory, so the page is always 1.
+            .cursor_position_extended => {
+                const pos = self.cursorReportPos();
+
+                var msg: termio.Message = .{ .write_small = .{} };
+                const resp = try std.fmt.bufPrint(&msg.write_small.data, "\x1B[?{};{};1R", .{
                     pos.y + 1,
                     pos.x + 1,
                 });
@@ -3138,10 +3319,24 @@ pub const StreamHandler = struct {
         if (self.suppressPtyReportForTmuxGateway("kitty keyboard")) return;
         log.debug("querying kitty keyboard mode", .{});
         var data: termio.Message.WriteReq.Small.Array = undefined;
-        const resp = try std.fmt.bufPrint(&data, "\x1b[?{}u", .{
+        const resp = try std.mem.print(&data, "\x1b[?{}u", .{
             self.terminal.screens.active.kitty_keyboard.current().int(),
         });
 
+        self.messageWriter(.{
+            .write_small = .{
+                .data = data,
+                .len = @intCast(resp.len),
+            },
+        });
+    }
+
+    pub fn queryModifyOtherKeys(self: *StreamHandler) !void {
+        // XTQMODKEYS reply: `CSI > 4 ; Pv m`.
+        var buf: [16]u8 = undefined;
+        const report = try self.terminal.modifyOtherKeysReport(&buf);
+        var data: termio.Message.WriteReq.Small.Array = undefined;
+        const resp = try std.fmt.bufPrint(&data, "\x1b[{s}", .{report});
         self.messageWriter(.{
             .write_small = .{
                 .data = data,
@@ -3157,7 +3352,7 @@ pub const StreamHandler = struct {
         if (self.suppressPtyReportForTmuxGateway("XTVERSION")) return;
         log.debug("reporting XTVERSION: ghostty {s}", .{build_config.version_string});
         var buf: [288]u8 = undefined;
-        const resp = try std.fmt.bufPrint(
+        const resp = try std.mem.print(
             &buf,
             "\x1BP>|{s} {s}\x1B\\",
             .{
@@ -3368,11 +3563,11 @@ pub const StreamHandler = struct {
         const req = try alloc.create(apprt.ClipboardRequest.KittyRead);
         const mimes = try alloc.alloc([:0]const u8, mimes_len);
         for (mimes_buf[0..mimes_len], mimes) |src, *dst| {
-            dst.* = try alloc.dupeZ(u8, src);
+            dst.* = try alloc.dupeSentinel(u8, src, 0);
         }
         const id = try alloc.dupe(u8, meta.id);
         const pw_owned = try alloc.dupe(u8, pw);
-        const name_owned = try alloc.dupeZ(u8, meta.name);
+        const name_owned = try alloc.dupeSentinel(u8, meta.name, 0);
         req.* = .{
             // The arena must be copied in last so it tracks every
             // allocation above.
@@ -3587,12 +3782,12 @@ pub const StreamHandler = struct {
             committed.contents.len,
         );
         for (committed.contents, contents) |src, *dst| dst.* = .{
-            .mime = try alloc.dupeZ(u8, src.mime),
-            .data = try alloc.dupeZ(u8, src.data),
+            .mime = try alloc.dupeSentinel(u8, src.mime, 0),
+            .data = try alloc.dupeSentinel(u8, src.data, 0),
         };
         const id = try alloc.dupe(u8, committed.id);
         const pw_owned = try alloc.dupe(u8, pw);
-        const name_owned = try alloc.dupeZ(u8, committed.name);
+        const name_owned = try alloc.dupeSentinel(u8, committed.name, 0);
         req.* = .{
             // The arena must be copied in last so it tracks every
             // allocation above.
@@ -3714,7 +3909,7 @@ pub const StreamHandler = struct {
             return;
         }
 
-        if (builtin.os.tag == .windows) {
+        if (builtin.target.os.tag == .windows) {
             log.warn("reportPwd unimplemented on windows", .{});
             return;
         }
@@ -3723,7 +3918,7 @@ pub const StreamHandler = struct {
         // for this OSC 7 context (e.g. kitty-shell-cwd expects the full,
         // unencoded path).
         const uri: std.Uri = internal_os.uri.parse(url, .{
-            .mac_address = comptime builtin.os.tag != .macos,
+            .mac_address = comptime builtin.target.os.tag != .macos,
             .raw_path = std.mem.startsWith(u8, url, "kitty-shell-cwd://"),
         }) catch |e| {
             log.warn("invalid url in OSC 7: {}", .{e});
@@ -3738,9 +3933,13 @@ pub const StreamHandler = struct {
         }
 
         var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = uri.getHost(&host_buffer) catch |err| switch (err) {
+        const host = osc7Host(uri, &host_buffer) catch |err| switch (err) {
             error.UriMissingHost => {
                 log.warn("OSC 7 uri must contain a hostname: {}", .{err});
+                return;
+            },
+            error.NameTooLong => {
+                log.warn("failed to get full hostname for OSC 7 validation: {}", .{err});
                 return;
             },
         };
@@ -3748,7 +3947,7 @@ pub const StreamHandler = struct {
         // OSC 7 is a little sketchy because anyone can send any value from
         // any host (such an SSH session). The best practice terminals follow
         // is to valid the hostname to be local.
-        const host_valid = internal_os.hostname.isLocal(host.bytes) catch |err| switch (err) {
+        const host_valid = internal_os.hostname.isLocal(host) catch |err| switch (err) {
             error.PermissionDenied,
             error.Unexpected,
             => {
@@ -3757,16 +3956,17 @@ pub const StreamHandler = struct {
             },
         };
         if (!host_valid) {
-            log.warn("OSC 7 host ({s}) must be local", .{host.bytes});
+            log.warn("OSC 7 host ({s}) must be local", .{host});
             return;
         }
 
         // We need the raw path, which might require unescaping. We try to
         // avoid making any heap allocations by using the stack first.
         var arena_alloc: std.heap.ArenaAllocator = .init(self.alloc);
-        var stack_alloc = std.heap.stackFallback(1024, arena_alloc.allocator());
+        var stack_alloc_buf: [1024]u8 = undefined;
+        var stack_alloc: std.heap.BufferFirstAllocator = .init(&stack_alloc_buf, arena_alloc.allocator());
         defer arena_alloc.deinit();
-        const path = try uri.path.toRawMaybeAlloc(stack_alloc.get());
+        const path = try uri.path.toRawMaybeAlloc(stack_alloc.allocator());
 
         log.debug("terminal pwd: {s}", .{path});
         try self.terminal.setPwd(path);
@@ -3908,7 +4108,7 @@ pub const StreamHandler = struct {
                             },
                         });
                     }
-                    mask.* = .initEmpty();
+                    mask.* = .empty;
                 },
 
                 .reset_special => log.warn(
@@ -3963,7 +4163,7 @@ pub const StreamHandler = struct {
                             .dynamic => |dynamic| try response.writer.print(
                                 "\x1b]{d};rgb:{x:0>4}/{x:0>4}/{x:0>4}",
                                 .{
-                                    @intFromEnum(dynamic),
+                                    @backingInt(dynamic),
                                     @as(u16, color.r) * 257,
                                     @as(u16, color.g) * 257,
                                     @as(u16, color.b) * 257,
@@ -3985,7 +4185,7 @@ pub const StreamHandler = struct {
                             .dynamic => |dynamic| try response.writer.print(
                                 "\x1b]{d};rgb:{x:0>2}/{x:0>2}/{x:0>2}",
                                 .{
-                                    @intFromEnum(dynamic),
+                                    @backingInt(dynamic),
                                     @as(u16, color.r),
                                     @as(u16, color.g),
                                     @as(u16, color.b),
@@ -4075,6 +4275,7 @@ pub const StreamHandler = struct {
             .csi_14_t => self.emitSizeReport(.csi_14_t),
             .csi_16_t => self.emitSizeReport(.csi_16_t),
             .csi_18_t => self.emitSizeReport(.csi_18_t),
+            .csi_19_t => self.emitSizeReport(.csi_19_t),
             .csi_21_t => self.surfaceMessageWriter(.{ .report_title = .csi_21_t }),
         }
     }
@@ -4184,7 +4385,9 @@ pub const StreamHandler = struct {
         switch (cmd) {
             .query => |terminator| switch (terminator) {
                 inline else => |t| self.messageWriter(.{
-                    .write_stable = "\x1b]7501;?" ++ comptime t.string(),
+                    .write_stable = "\x1b]7501;" ++
+                        terminal.osc.program_status.query_reply ++
+                        comptime t.string(),
                 }),
             },
             .report => |report| {
@@ -4219,7 +4422,11 @@ pub const StreamHandler = struct {
             .vertical => |children| {
                 for (children) |child| logPaneIds(child);
             },
+            .empty => {},
         }
+        for (layout.floating) |f| log.debug("tmux floating pane id={} pos={}x{}+{}+{} z={}", .{
+            f.pane, f.width, f.height, f.x, f.y, f.z,
+        });
     }
 
     test "logPaneIds walks single leaf pane" {
@@ -4325,20 +4532,76 @@ pub const StreamHandler = struct {
 
     test "pane color scheme relay is dropped after viewer teardown" {
         if (comptime !tmux_enabled) return;
-        try std.testing.expect(isPaneColorSchemeRelay(
-            "rootshell-report-color-scheme -t %7 dark transition\n",
-        ));
 
-        // Only tmux_viewer is initialized deliberately. The teardown branch
-        // must return before touching a mailbox or allocator; attempting the
-        // old direct-write fallback would trip on the undefined fields.
+        // The relay is an internal message for the viewer, not tmux syntax.
+        // Only tmux_viewer is initialized deliberately: the teardown branch
+        // must return before touching a mailbox or allocator.
         var handler: StreamHandler = undefined;
         handler.tmux_viewer = null;
-        handler.tmuxQueuePaneCommand(
-            "rootshell-report-color-scheme -t %7 dark transition\n",
-        );
+        handler.tmuxQueuePaneCommand(&.{
+            .alloc = undefined,
+            .data = "rootshell-report-color-scheme -t %7 dark transition\n",
+            .generation = 0,
+            .tracked = false,
+        });
     }
 };
+
+/// Returns the raw (percent-decoded) host of an OSC 7 URI.
+///
+/// This deliberately does not check that the host is a valid RFC 1123
+/// hostname. The host only has to match the local hostname (see
+/// `internal_os.hostname.isLocal`), and local hostnames are often not
+/// valid RFC 1123 hostnames: macOS allows names like "Foo's MacBook Pro",
+/// some systems use underscores, and some report a MAC address.
+fn osc7Host(
+    uri: std.Uri,
+    buffer: *[std.Io.net.HostName.max_len]u8,
+) error{ UriMissingHost, NameTooLong }![]const u8 {
+    const component = uri.host orelse return error.UriMissingHost;
+    return component.toRaw(buffer) catch |err| switch (err) {
+        error.NoSpaceLeft => error.NameTooLong,
+    };
+}
+
+test "osc7Host accepts hostnames that are not RFC 1123" {
+    const testing = std.testing;
+
+    const Case = struct {
+        url: []const u8,
+        host: []const u8,
+        mac_address: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .url = "kitty-shell-cwd://Foo MacBook Pro/tmp", .host = "Foo MacBook Pro" },
+        .{ .url = "file://Foo's MacBook Pro/tmp", .host = "Foo's MacBook Pro" },
+        .{ .url = "file://my_host/tmp", .host = "my_host" },
+        .{ .url = "file://h%C3%B6st/tmp", .host = "höst" },
+        .{ .url = "file://example.com/tmp", .host = "example.com" },
+        .{
+            .url = "file://12:34:56:78:90:aa/tmp",
+            .host = "12:34:56:78:90:aa",
+            .mac_address = true,
+        },
+    };
+
+    for (cases) |case| {
+        const uri = try internal_os.uri.parse(case.url, .{
+            .mac_address = case.mac_address,
+            .raw_path = std.mem.startsWith(u8, case.url, "kitty-shell-cwd://"),
+        });
+        var buf: [std.Io.net.HostName.max_len]u8 = undefined;
+        try testing.expectEqualStrings(case.host, try osc7Host(uri, &buf));
+    }
+}
+
+test "osc7Host requires a host" {
+    const testing = std.testing;
+
+    const uri = try internal_os.uri.parse("file:///tmp", .{});
+    var buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    try testing.expectError(error.UriMissingHost, osc7Host(uri, &buf));
+}
 
 test "kitty clipboard read: targets-only never consumes a one-time grant" {
     const testing = std.testing;

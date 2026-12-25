@@ -14,6 +14,9 @@ const math = @import("../math.zig");
 const Surface = @import("../Surface.zig");
 const link = @import("link.zig");
 const redactpkg = @import("redact.zig");
+const perfpkg = @import("perf.zig");
+const damagepkg = @import("damage.zig");
+const contrast = @import("contrast.zig");
 const cellpkg = @import("cell.zig");
 const noMinContrast = cellpkg.noMinContrast;
 const constraintWidth = cellpkg.constraintWidth;
@@ -34,16 +37,27 @@ const getConstraint = @import("../font/nerd_font_attributes.zig").getConstraint;
 
 const FileType = @import("../file_type.zig").FileType;
 
-const macos = switch (builtin.os.tag) {
+const macos = switch (builtin.target.os.tag) {
     .macos => @import("macos"),
     else => void,
 };
 
 const IOSDisplayLink = @import("metal/IOSDisplayLink.zig").IOSDisplayLink;
 
-const DisplayLink = switch (builtin.os.tag) {
-    .macos => *macos.video.DisplayLink,
-    .ios, .maccatalyst, .visionos => *IOSDisplayLink,
+/// ROOTSHELL: the iOS-family targets pace drawing with a CADisplayLink.
+const ios_family = switch (builtin.target.os.tag) {
+    .ios, .maccatalyst, .visionos => true,
+    else => false,
+};
+
+/// The display link used to pace drawing to the display's refresh
+/// rate. macOS has upstream's CVDisplayLink and the iOS-family targets
+/// the fork's CADisplayLink, which differ in how they start and stop.
+/// Everywhere else this is void and the display link code paths compile
+/// away.
+const DisplayLink = switch (builtin.target.os.tag) {
+    .macos => @import("DisplayLink.zig"),
+    .ios, .maccatalyst, .visionos => IOSDisplayLink,
     else => void,
 };
 
@@ -71,6 +85,14 @@ const CustomShaderWakeMode = enum {
     draw,
     watchdog,
 };
+
+fn cursorEffectNeedsPass(effect: shadertoy.CursorEffect, scrolling: bool, animating: bool) bool {
+    return switch (effect) {
+        .none => true, // Unmarked shaders and chains always run.
+        .trail => !scrolling and animating,
+        .overlay => !scrolling,
+    };
+}
 
 fn cursorAnimationMayStart(mode: configpkg.CustomShaderAnimation, focused: bool) bool {
     return switch (mode) {
@@ -162,6 +184,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// being modified, and also when it's being accessed in `drawFrame`.
         draw_mutex: std.Io.Mutex = .init,
 
+        /// ROOTSHELL-PERF: counters for the render bench.
+        perf: perfpkg.Counters = .{},
+
         /// The configuration we need derived from the main config.
         config: DerivedConfig,
 
@@ -188,6 +213,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Current cursor blink alpha for animated blink modes.
         cursor_blink_alpha: f64 = 1.0,
+
+        /// ROOTSHELL: grid rows above the viewport (top inset) in the cells
+        /// drawFrame reads. Set with them under draw_mutex.
+        grid_row_shift: u32 = 0,
 
         /// True if the window is visible.
         visible: bool,
@@ -230,11 +259,37 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// but we keep this around so that we don't reallocate. Each set of
         /// cells goes into a separate shader.
         cells: cellpkg.Contents,
+        contrast_cache: contrast.Cache = .{},
 
         /// Set to true after rebuildCells is called. This can be used
         /// to determine if any possible changes have been made to the
         /// cells for the draw call.
         cells_rebuilt: bool = false,
+
+        /// ROOTSHELL-DAMAGE: fingerprints of the rows last built into `cells`
+        /// (indexed like its rows) and of the cursor, the rows that changed
+        /// since the last committed frame, and that frame's uniforms and
+        /// target config. All under draw_mutex.
+        row_prints: []damagepkg.Fingerprint = &.{},
+        row_prints_valid: bool = false,
+        cursor_print: CursorPrint = .{},
+        damage: damagepkg.Rows = .{},
+        drawn_uniforms: ?shaderpkg.Uniforms = null,
+        drawn_target_config: usize = 0,
+
+        /// ROOTSHELL-DAMAGE: set from any thread when the screen may not
+        /// show the last committed frame (dropped or failed frame, refresh).
+        damage_invalid: std.atomic.Value(bool) = .init(false),
+
+        /// ROOTSHELL-PERF: spare frame resources for the bench's verify
+        /// mode. Null unless that mode has run. Under draw_mutex.
+        verify_state: ?FrameState = null,
+
+        /// Set to true after the Kitty image placements are rebuilt. Like
+        /// `cells_rebuilt`, this means the next frame must be drawn. This
+        /// matters when the images change but no cell does, for example
+        /// when a program places an image.
+        images_rebuilt: bool = false,
 
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
@@ -278,10 +333,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Graphics API state.
         api: GraphicsAPI,
 
-        /// The CVDisplayLink used to drive the rendering loop in
-        /// sync with the display. This is void on platforms that
-        /// don't support a display link.
-        display_link: ?DisplayLink = null,
+        /// The display link that paces drawing to the display's refresh
+        /// rate. It is created lazily on the render thread the first
+        /// time `syncDisplayLink` runs, and stays null if vsync is
+        /// disabled or creation failed. This is void on platforms
+        /// without a display link.
+        ///
+        /// The link is only ever started and stopped on the main thread.
+        /// See `renderer/DisplayLink.zig` for why that matters.
+        display_link: if (DisplayLink != void) ?*DisplayLink else void =
+            if (DisplayLink != void) null else {},
 
         /// Timestamp of the most recent damage-driven render-thread draw.
         /// iOS/visionOS display-link idle-pause bookkeeping (see
@@ -292,6 +353,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// ROOTSHELL: awake-clock nanoseconds of the latest app scroll input
         /// (0 = none). Written on the app thread, read on the render thread.
         scroll_input_ns: std.atomic.Value(i64) = .init(0),
+
+        /// ROOTSHELL-COALESCE: awake-clock nanoseconds of the latest user
+        /// input (0 = none). Written on the app thread.
+        user_input_ns: std.atomic.Value(i64) = .init(0),
+
+        /// ROOTSHELL-DAMAGE: awake-clock nanoseconds of the latest frames
+        /// with damage, newest at `damage_times_next - 1`. Their rate
+        /// decides whether the display link is worth running. Render
+        /// thread only, under draw_mutex.
+        damage_times: [link_fast_frames]i64 = @splat(0),
+        damage_times_next: usize = 0,
+
+        /// ROOTSHELL: awake-clock nanoseconds since which each swap chain
+        /// surface has been seen in use without a break (0 = free), and
+        /// whether the last draw ran out the surface-guard wait. Render
+        /// thread only, under draw_mutex.
+        surface_busy_since_ns: [GraphicsAPI.swap_chain_count]i64 = @splat(0),
+        surface_guard_waited_out: bool = false,
 
         /// Health of the most recently completed frame.
         health: std.atomic.Value(Health) = .{ .raw = .healthy },
@@ -322,6 +401,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Whether or not we have custom shaders.
         has_custom_shaders: bool = false,
+
+        /// Only a standalone cursor effect may bypass post-processing.
+        cursor_effect: shadertoy.CursorEffect = .none,
 
         /// Maximum cursor animation duration across all loaded shaders (seconds).
         /// null means continuous animation is required (no finite duration).
@@ -367,9 +449,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// wakeup.
         kitty_animation_next_ms: ?u64 = null,
 
+        /// ROOTSHELL-PREDICT (id=generic-prediction-field): when typing
+        /// prediction next needs a frame without new output (`.awake` ns),
+        /// from the most recent frame update.
+        prediction_next_ns: ?u64 = null,
+
         const HighlightTag = enum(u8) {
             search_match,
             search_match_selected,
+        };
+
+        /// ROOTSHELL-DAMAGE: the cursor as last built: a hash of its cells
+        /// and uniforms, and the rows it touches.
+        const CursorPrint = struct {
+            hash: u64 = 0,
+            rows: ?damagepkg.Span = null,
         };
         /// Swap chain which maintains multiple copies of the state needed to
         /// render a frame, so that we can start building the next frame while
@@ -458,6 +552,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             /// Custom shader state, this is null if we have no custom shaders.
             custom_shader_state: ?CustomShaderState = null,
+
+            /// ROOTSHELL-DAMAGE: rows changed since `target` was last drawn,
+            /// and the uniforms it was drawn with. A new target needs it all.
+            damage: damagepkg.Rows = .{},
+            drawn_uniforms: ?shaderpkg.Uniforms = null,
 
             const UniformBuffer = Buffer(shaderpkg.Uniforms);
             const CellBgBuffer = Buffer(shaderpkg.CellBg);
@@ -552,6 +651,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const target = try api.initTarget(width, height);
                 self.target.deinit();
                 self.target = target;
+                self.damage.markFull();
             }
         };
 
@@ -662,7 +762,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             font_thicken: bool,
             font_thicken_strength: u8,
-            font_features: std.ArrayListUnmanaged([:0]const u8),
+            font_features: std.ArrayList([:0]const u8),
             font_styles: font.CodepointResolver.StyleStatus,
             font_shaping_break: configpkg.FontShapingBreak,
             cursor_color: ?configpkg.Config.TerminalColor,
@@ -682,6 +782,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             bold_color: ?terminal.Style.BoldColor,
             faint_opacity: u8,
             min_contrast: f32,
+            improve_text_contrast: bool,
             padding_color: configpkg.WindowPaddingColor,
             custom_shaders: configpkg.RepeatablePath,
             bg_image: ?configpkg.Path,
@@ -750,6 +851,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .faint_opacity = @intFromFloat(@ceil(config.@"faint-opacity" * 255)),
 
                     .min_contrast = @floatCast(config.@"minimum-contrast"),
+                    .improve_text_contrast = config.@"improve-text-contrast",
                     .padding_color = config.@"window-padding-color",
 
                     .selection_background = config.@"selection-background",
@@ -819,18 +921,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // CADisplayLink takes no such callback and iOS never calls that
             // entry point, so the iOS/visionOS link is still created eagerly
             // here. ROOTSHELL: iOS display link.
-            const display_link: ?DisplayLink = switch (builtin.os.tag) {
+            const display_link: @FieldType(Self, "display_link") = switch (builtin.target.os.tag) {
                 .ios, .maccatalyst, .visionos => if (options.config.vsync)
                     try IOSDisplayLink.init()
                 else
                     null,
-                else => null,
+                .macos => null,
+                else => {},
             };
-            errdefer if (display_link) |v| v.release();
+            errdefer if (comptime ios_family) {
+                if (display_link) |v| v.release();
+            };
 
             var result: Self = .{
                 .alloc = alloc,
                 .config = options.config,
+                .contrast_cache = .{ .target = @max(4.5, options.config.min_contrast) },
                 .surface_mailbox = options.surface_mailbox,
                 .grid_metrics = font_critical.metrics,
                 .size = options.size,
@@ -854,9 +960,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .grid_padding = undefined,
                     .screen_size = undefined,
                     .padding_extend = .{},
-                    .min_contrast = options.config.min_contrast,
+                    .min_contrast = if (options.config.improve_text_contrast) 1 else options.config.min_contrast,
                     .cursor_pos = .{ std.math.maxInt(u16), std.math.maxInt(u16) },
-                    .cursor_color = undefined,
+                    // Defined from the start: frames are compared by value.
+                    .cursor_color = @splat(0),
                     .bg_color = .{
                         options.config.background.r,
                         options.config.background.g,
@@ -951,8 +1058,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Catalyst uses the same CADisplayLink (Zig 0.16 split `.maccatalyst`
         /// out of `.ios`), so it needs the same guard.
         pub fn preThreadDeinit(self: *Self) void {
-            if (comptime !(builtin.os.tag == .ios or builtin.os.tag == .maccatalyst or builtin.os.tag == .visionos)) return;
-            if (comptime DisplayLink == void) return;
+            if (comptime !ios_family) return;
             const display_link = self.display_link orelse return;
             display_link.invalidateSync();
         }
@@ -967,13 +1073,27 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.arena.deinit();
             if (self.redact) |*r| r.deinit();
+            self.alloc.free(self.row_prints);
 
             self.latest_frame.deinit(global.io());
 
+            // Stop and release the display link. Surfaces are destroyed
+            // on the main thread, where `close` stops the link before
+            // returning. After this the display link callback is never
+            // invoked again, so `renderer.Thread` can free the `draw_now`
+            // handle the callback points at.
+            //
+            // ROOTSHELL: the iOS-family link was already invalidated in
+            // preThreadDeinit; its release invalidates again and frees it.
             if (DisplayLink != void) {
                 if (self.display_link) |display_link| {
-                    display_link.stop() catch {};
-                    display_link.release();
+                    if (comptime ios_family) {
+                        display_link.stop() catch {};
+                        display_link.release();
+                    } else {
+                        display_link.close();
+                    }
+                    self.display_link = null;
                 }
             }
 
@@ -1036,14 +1156,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             self.shaders = shaders;
             self.has_custom_shaders = has_custom_shaders;
+            self.cursor_effect = if (loaded_shaders.len == 1) loaded_shaders[0].metadata.cursor_effect else .none;
             self.cursor_animation_duration = max_duration;
             self.has_continuous_shader = has_continuous;
             self.cursor_animation_active = false;
-            self.custom_shader_uniforms.previous_cursor = self.custom_shader_uniforms.current_cursor;
-            self.custom_shader_uniforms.previous_cursor_color = self.custom_shader_uniforms.current_cursor_color;
-            if (max_duration) |duration| {
-                self.custom_shader_uniforms.cursor_change_time = self.custom_shader_uniforms.time - duration - 0.001;
-            }
+            self.resetCursorTrail();
 
             // Log animation configuration
             if (has_custom_shaders) {
@@ -1119,11 +1236,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // If we don't support a display link we have no work to do.
             if (comptime DisplayLink == void) return;
 
-            // Stop our display link. If this fails its okay it just means
-            // that we either never started it or the view its attached to
-            // is gone which is fine.
+            // Ask the display link to stop. The stop itself happens on
+            // the main thread shortly after. `deinit` later stops the
+            // link for certain before anything the display link callback
+            // references is freed.
             const display_link = self.display_link orelse return;
-            display_link.stop() catch {};
+            if (comptime ios_family) {
+                display_link.stop() catch {};
+            } else {
+                display_link.setRunning(false);
+            }
         }
 
         /// This is called by the GTK apprt after the surface is
@@ -1224,8 +1346,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return self.latest_frame.take(global.io());
         }
 
+        /// The display link output callback. CoreVideo invokes this on
+        /// its own thread once per display refresh while the link is
+        /// running. All it does is wake the render thread, which then
+        /// draws a frame.
         fn displayLinkCallback(
-            _: DisplayLink,
+            _: if (ios_family) *IOSDisplayLink else *macos.video.DisplayLink,
             ud: ?*xev.Async,
         ) void {
             const draw_now = ud orelse return;
@@ -1239,15 +1365,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.terminal_state.dirty = .full;
         }
 
-        /// Called when we get an updated display ID for our display link.
-        /// This is only relevant on macOS where CVDisplayLink can be tied to
-        /// a specific display. On iOS, CADisplayLink auto-tracks the display.
+        /// Called when the window moves to a different display, with
+        /// the CGDirectDisplayID of the new one. The display link is
+        /// bound to that display so that it follows its refresh rate.
+        /// This is only relevant on macOS: on iOS, CADisplayLink
+        /// auto-tracks the display.
+        ///
+        /// Must be called on the render thread.
         pub fn setMacOSDisplayID(
             self: *Self,
             id: u32,
             draw_now: *xev.Async,
         ) !void {
-            if (comptime builtin.os.tag != .macos) return;
+            if (comptime builtin.target.os.tag != .macos) return;
             if (comptime DisplayLink == void) return;
             self.syncDisplayLink(id, draw_now);
         }
@@ -1305,9 +1435,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // cheap liveness watchdog on CADisplayLink platforms. The
             // watchdog callback performs no draw unless the link is stale.
             const shader_wake: ?AnimationWake = shader: {
-                const needs_vsync_watchdog = comptime builtin.os.tag == .ios or
-                    builtin.os.tag == .maccatalyst or
-                    builtin.os.tag == .visionos;
+                const needs_vsync_watchdog = comptime builtin.target.os.tag == .ios or
+                    builtin.target.os.tag == .maccatalyst or
+                    builtin.target.os.tag == .visionos;
                 break :shader switch (customShaderWakeMode(
                     self.shaderAnimationActive(),
                     self.vsyncTicking(),
@@ -1326,7 +1456,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // updates the deadline is absolute on the animation
             // clock, so a stream of draw wakes recomputing this
             // cannot starve it into the future.
-            const kitty_delay: ?u64 = kitty: {
+            const kitty_frame_delay: ?u64 = kitty: {
                 const next = self.kitty_animation_next_ms orelse break :kitty null;
                 const base = self.kitty_animation_clock orelse break :kitty null;
                 const now: std.Io.Timestamp = .now(global.io(), .awake);
@@ -1338,6 +1468,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // overdue frame is picked up on the next wake.
                 break :kitty @max(next -| now_ms, draw_interval_ms);
             };
+
+            // ROOTSHELL-PREDICT (id=generic-prediction-wake): typing
+            // prediction judges pending input on a deadline, which needs
+            // a frame update even when no output arrives.
+            const predict_delay: ?u64 = predict: {
+                const next = self.prediction_next_ns orelse break :predict null;
+                const now: std.Io.Timestamp = .now(global.io(), .awake);
+                const now_ns: u64 = @intCast(@max(0, now.nanoseconds));
+                const delay_ns = next -| now_ns;
+                break :predict @max(
+                    (delay_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms,
+                    1,
+                );
+            };
+            const kitty_delay: ?u64 = if (kitty_frame_delay) |k|
+                (if (predict_delay) |p| @min(k, p) else k)
+            else
+                predict_delay;
 
             // An update wake includes a draw, so it wins ties.
             if (kitty_delay) |k| {
@@ -1351,9 +1499,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return null;
         }
 
-        /// True if our renderer is using vsync. If true, the renderer or apprt
-        /// is responsible for triggering draw_now calls to the render thread.
-        /// That is the only way to trigger a drawFrame.
+        /// Returns true if the display link is running, meaning frames
+        /// are paced by display refresh. In that case the render thread
+        /// must only draw when the display link wakes it through
+        /// `draw_now`, and not on its own.
+        ///
+        /// This reflects the link's actual state. Right after
+        /// `syncDisplayLink` asks the link to start, this is still false
+        /// until the main thread starts it, and the render thread draws
+        /// immediately in the meantime.
         pub fn hasVsync(self: *const Self) bool {
             if (comptime DisplayLink == void) return false;
             const display_link = self.display_link orelse return false;
@@ -1380,10 +1534,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         pub fn vsyncTicking(self: *const Self) bool {
             if (comptime DisplayLink == void) return false;
             const display_link = self.display_link orelse return false;
-            return switch (builtin.os.tag) {
+            return switch (builtin.target.os.tag) {
                 .ios, .maccatalyst, .visionos => display_link.isTicking(vsync_stale_ms),
                 else => display_link.isRunning(),
             };
+        }
+
+        /// ROOTSHELL-COALESCE: true while display link ticks will keep
+        /// coming: the link is ticking and nothing has asked it to stop.
+        pub fn vsyncPacing(self: *const Self) bool {
+            if (comptime DisplayLink == void) return false;
+            const display_link = self.display_link orelse return false;
+            if (comptime ios_family) {
+                return display_link.desiredRunning() and
+                    display_link.isTicking(vsync_stale_ms);
+            }
+            return display_link.isRunning();
         }
 
         /// Force a wedged display link to resume ticking. iOS/visionOS only
@@ -1391,7 +1557,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// rate-limits the actual re-kick internally.
         pub fn requestVsyncKick(self: *Self) void {
             if (comptime DisplayLink == void) return;
-            if (comptime builtin.os.tag != .ios and builtin.os.tag != .maccatalyst and builtin.os.tag != .visionos) return;
+            if (comptime builtin.target.os.tag != .ios and builtin.target.os.tag != .maccatalyst and builtin.target.os.tag != .visionos) return;
             const display_link = self.display_link orelse return;
             display_link.requestKick();
         }
@@ -1402,10 +1568,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// pre-normalized from the apprt.
         pub fn setFrameRateRange(self: *Self, range: renderer.Message.FrameRateRange) void {
             if (comptime DisplayLink == void) return;
-            if (comptime builtin.os.tag != .ios and builtin.os.tag != .maccatalyst and builtin.os.tag != .visionos) return;
+            if (comptime builtin.target.os.tag != .ios and builtin.target.os.tag != .maccatalyst and builtin.target.os.tag != .visionos) return;
             const display_link = self.display_link orelse return;
             display_link.setFrameRateRange(range.min, range.max, range.preferred);
         }
+
+        /// ROOTSHELL: a surface in use this long, while another has been
+        /// freed, is held by something other than the display.
+        const surface_held_ms: i64 = 100;
 
         /// ROOTSHELL: scroll mode lasts this long after the latest scroll input.
         const scroll_mode_ms: i64 = 150;
@@ -1416,12 +1586,31 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.scroll_input_ns.store(@intCast(now.nanoseconds), .monotonic);
         }
 
+        /// ROOTSHELL-COALESCE: how long after input its echo is drawn the
+        /// moment it arrives. Covers a slow round trip to a remote host.
+        const input_active_ms: i64 = 300;
+
+        /// ROOTSHELL-COALESCE: the user typed, clicked or pasted. Any thread.
+        pub fn noteUserInput(self: *Self) void {
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
+            self.user_input_ns.store(@intCast(now.nanoseconds), .monotonic);
+        }
+
+        /// ROOTSHELL-COALESCE: true while output is likely an echo of input.
+        pub fn inputActive(self: *const Self) bool {
+            const last = self.user_input_ns.load(.monotonic);
+            if (last == 0) return false;
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
+            const elapsed: i64 = @as(i64, @intCast(now.nanoseconds)) - last;
+            return elapsed < input_active_ms * std.time.ns_per_ms;
+        }
+
         /// ROOTSHELL: true while the app's scroll view drives the viewport.
         /// Each scroll update then draws directly and the iOS-family link stays
         /// parked: a running link drops UIKit's deceleration to 60 Hz and below,
         /// which reads as a stuttering coast.
         pub fn scrollActive(self: *const Self) bool {
-            if (comptime builtin.os.tag != .ios and builtin.os.tag != .maccatalyst and builtin.os.tag != .visionos) return false;
+            if (comptime builtin.target.os.tag != .ios and builtin.target.os.tag != .maccatalyst and builtin.target.os.tag != .visionos) return false;
             const last = self.scroll_input_ns.load(.monotonic);
             if (last == 0) return false;
             const now: std.Io.Timestamp = .now(global.io(), .awake);
@@ -1441,6 +1630,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// on cheap direct draws.
         const link_restart_burst_ms: u64 = 100;
 
+        /// ROOTSHELL-DAMAGE: frames that change only a few rows (a spinner,
+        /// a clock, an echo) are cheap to draw directly, and a running link
+        /// holds the display at a high refresh rate between them. They
+        /// start the link only once this many arrive within this window,
+        /// which is about 40 a second.
+        const link_fast_frames = 8;
+        const link_fast_window_ms: i64 = 200;
+
+        /// ROOTSHELL-DAMAGE: at most this share of the grid's rows counts
+        /// as a few rows.
+        const link_small_damage_divisor = 4;
+
         /// Display-link idle-pause bookkeeping, called from every
         /// render-thread drawFrame on iOS/visionOS (caller holds draw_mutex).
         /// Damage frames stamp activity and may restart a paused link;
@@ -1457,11 +1658,27 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// which also resets any idle pause.
         fn reconcileLinkIdleLocked(
             self: *Self,
-            damaged: bool,
+            any_damage: bool,
+            small_damage: bool,
             shader_animation_active: bool,
+            scrolling: bool,
         ) void {
             const display_link = self.display_link orelse return;
             const now: std.Io.Timestamp = .now(global.io(), .awake);
+
+            // ROOTSHELL-DAMAGE: small damage counts toward the link only
+            // when it keeps coming fast. Otherwise it is drawn directly and
+            // the link idles out below as if nothing had happened.
+            const damaged = damaged: {
+                if (!any_damage) break :damaged false;
+                const now_ns: i64 = @intCast(now.nanoseconds);
+                const oldest = self.damage_times[self.damage_times_next];
+                self.damage_times[self.damage_times_next] = now_ns;
+                self.damage_times_next = (self.damage_times_next + 1) % link_fast_frames;
+                if (!small_damage or perfpkg.flags().legacy_link) break :damaged true;
+                break :damaged oldest != 0 and
+                    now_ns - oldest <= link_fast_window_ms * std.time.ns_per_ms;
+            };
 
             // Cursor effects are short, high-fidelity bursts. Start the link
             // immediately for them (rather than waiting for a second damage
@@ -1484,7 +1701,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             // Scroll mode keeps the link parked; idle rules resume after it.
-            if (self.scrollActive()) {
+            if (scrolling) {
                 if (damaged) self.last_damage = now;
                 if (display_link.desiredRunning())
                     display_link.stop() catch {};
@@ -1524,10 +1741,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         pub fn displayLinkLastTickAgeMs(self: *const Self) i64 {
             if (comptime DisplayLink == void) return -1;
             const display_link = self.display_link orelse return -1;
-            return switch (builtin.os.tag) {
+            return switch (builtin.target.os.tag) {
                 .ios, .maccatalyst, .visionos => display_link.lastTickAgeMs(),
                 else => -1,
             };
+        }
+
+        /// ROOTSHELL-PERF: counters for the render bench. Any thread.
+        pub fn perfSnapshot(self: *const Self) perfpkg.Snapshot {
+            var result = self.perf.snapshot();
+            if (comptime ios_family) {
+                if (self.display_link) |display_link| {
+                    result.link_ticks = display_link.tick_count.load(.monotonic);
+                    result.link_starts = display_link.start_count.load(.monotonic);
+                }
+            }
+            return result;
         }
 
         /// Callback when the focus changes for the terminal this is rendering.
@@ -1547,9 +1776,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // — because iOS focus delivery is gated/droppable and a focus change
             // must never strand a still-visible surface with a stopped link (the
             // permanent render-freeze). So this is macOS-only.
-            if (comptime builtin.os.tag != .ios and
-                builtin.os.tag != .maccatalyst and
-                builtin.os.tag != .visionos)
+            if (comptime builtin.target.os.tag != .ios and
+                builtin.target.os.tag != .maccatalyst and
+                builtin.target.os.tag != .visionos)
             {
                 self.syncDisplayLink(null, null);
             }
@@ -1559,6 +1788,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// frames can be presented.
         pub fn setPresentationHealth(self: *Self, health: Health) void {
             self.presentation_health.store(health, .seq_cst);
+
+            // ROOTSHELL-DAMAGE: the apprt could not show a frame, or can
+            // again. Either way the next one must be drawn and handed over.
+            self.invalidateDamage();
         }
 
         /// Returns how well frames can be presented.
@@ -1576,6 +1809,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 defer self.draw_mutex.unlock(global.io());
                 self.visible = visible;
             }
+
+            // ROOTSHELL-DAMAGE: the app asserts visibility to recover a
+            // surface, so the frame that follows must really present.
+            if (visible) self.invalidateDamage();
             // iOS/visionOS: occlusion is the reliable, non-droppable signal;
             // focus delivery is gated and droppable. A visible surface keeps its
             // link running REGARDLESS of focus — else a dropped/raced focus(true)
@@ -1583,9 +1820,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // is normally on-screen so an unfocused-but-visible link is cheap, and
             // split panes render smoothly. macOS uses upstream's rule in
             // syncDisplayLink.
-            if (comptime builtin.os.tag == .ios or
-                builtin.os.tag == .maccatalyst or
-                builtin.os.tag == .visionos)
+            if (comptime builtin.target.os.tag == .ios or
+                builtin.target.os.tag == .maccatalyst or
+                builtin.target.os.tag == .visionos)
             link: {
                 const display_link = self.display_link orelse break :link;
                 if (visible) {
@@ -1624,6 +1861,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 sc.deinit();
                 self.swap_chain = null;
             }
+            if (self.verify_state) |*v| {
+                v.deinit();
+                self.verify_state = null;
+            }
 
             // Release the shaders as well if we're unrealized.
             if (!self.display_realized) {
@@ -1631,14 +1872,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
-        /// Create or update the display link and match it to the current
-        /// surface state.
+        /// Create the display link if needed, then ask it to match the
+        /// current surface state: bound to `display_id` if one is given,
+        /// and running only while the surface is visible and has
+        /// something to draw (rebuilt cells or a running animation).
         ///
-        /// Must be called on the render thread and must NOT be called
-        /// while holding `draw_mutex`. Stopping a CVDisplayLink is a
-        /// blocking join on CoreVideo's IO thread, and the apprt calls
-        /// `drawFrame` (which takes `draw_mutex`) from the CoreAnimation
-        /// layer display path on the main thread.
+        /// `draw_now` is required the first time this is called, since
+        /// creating the link needs the handle its callback will notify.
+        /// Later calls can pass null.
+        ///
+        /// Must be called on the render thread. This never blocks. The
+        /// display link applies the requested state on the main thread
+        /// shortly after, because starting and stopping a CVDisplayLink
+        /// anywhere else can deadlock against CoreVideo's own display
+        /// reconfiguration handling. See `renderer/DisplayLink.zig`
+        /// for the full explanation.
         fn syncDisplayLink(
             self: *Self,
             display_id: ?u32,
@@ -1646,79 +1894,30 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ) void {
             if (comptime DisplayLink == void) return;
 
-            const display_link = self.display_link orelse display_link: {
-                // Lazy creation is macOS-only: CVDisplayLink needs the draw_now
-                // async that only setMacOSDisplayID supplies, and `macos.video`
-                // is `void` off macOS, so this must be comptime-eliminated
-                // rather than merely unreachable. The iOS/visionOS CADisplayLink
-                // is created eagerly in init instead.
-                if (comptime builtin.os.tag != .macos) return;
+            // ROOTSHELL: the iOS-family CADisplayLink is created eagerly in
+            // init (it needs no draw_now to exist) and is owned by setVisible
+            // and reconcileLinkIdleLocked, so none of the macOS rules below
+            // apply to it.
+            if (comptime ios_family) {
+                const display_link = self.display_link orelse return;
 
-                if (!self.config.vsync) return;
+                // Wire the renderer wake callback before start() queues ticks
+                // on the main run loop, while the renderer thread's async is
+                // stable.
                 const callback = draw_now orelse return;
-                const result = macos.video.DisplayLink.createWithActiveCGDisplays() catch |err| {
-                    // A locked macOS session can temporarily have no active
-                    // displays. Rendering can continue without vsync and a
-                    // later display update will retry this method.
-                    log.warn("error creating display link; using fallback rendering err={}", .{err});
-                    return;
-                };
-                result.setOutputCallback(
+                display_link.setOutputCallback(
                     xev.Async,
                     &displayLinkCallback,
                     callback,
                 ) catch |err| {
                     log.warn("error configuring display link err={}", .{err});
-                    result.release();
                     return;
                 };
 
-                self.display_link = result;
-                log.info("created display link", .{});
-                break :display_link result;
-            };
-
-            // The eagerly-created iOS-family link needs its renderer wake
-            // callback too. The lazy macOS branch above only configures newly
-            // created CVDisplayLinks. Wire this before start() queues ticks on
-            // the main run loop, while the renderer thread's async is stable.
-            if (comptime builtin.os.tag == .ios or
-                builtin.os.tag == .maccatalyst or
-                builtin.os.tag == .visionos)
-            {
-                if (draw_now) |callback| {
-                    display_link.setOutputCallback(
-                        xev.Async,
-                        &displayLinkCallback,
-                        callback,
-                    ) catch |err| {
-                        log.warn("error configuring display link err={}", .{err});
-                        return;
-                    };
-                }
-            }
-
-            // Also macOS-only: CADisplayLink auto-tracks its display and has no
-            // setCurrentCGDisplay.
-            if (comptime builtin.os.tag == .macos) {
-                if (display_id) |id| {
-                    log.info("updating display link display id={}", .{id});
-                    display_link.setCurrentCGDisplay(id) catch |err| {
-                        log.warn("error setting display link display id err={}", .{err});
-                    };
-                }
-            }
-
-            // ROOTSHELL: iOS-family links are owned by setVisible and
-            // reconcileLinkIdleLocked. The rule below reads isRunning(), which
-            // lags the async main-queue start/stop here: a start is skipped
-            // while a stop is queued, stranding the frame. Only loopEnter
-            // (draw_now set) syncs, with the fork's visible && focused rule.
-            if (comptime builtin.os.tag == .ios or
-                builtin.os.tag == .maccatalyst or
-                builtin.os.tag == .visionos)
-            {
-                if (draw_now == null) return;
+                // Upstream's rule reads isRunning(), which lags the async
+                // main-queue start/stop here: a start is skipped while a stop
+                // is queued, stranding the frame. Only loopEnter (draw_now
+                // set) syncs, with the fork's visible && focused rule.
                 if (self.visible and self.focused) {
                     display_link.start() catch {};
                 } else {
@@ -1727,19 +1926,38 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 return;
             }
 
+            const display_link = self.display_link orelse display_link: {
+                if (!self.config.vsync) return;
+                const callback = draw_now orelse return;
+                const result = DisplayLink.create(
+                    self.alloc,
+                    xev.Async,
+                    &displayLinkCallback,
+                    callback,
+                ) catch |err| {
+                    // A locked macOS session can temporarily have no active
+                    // displays. Rendering continues without vsync and the
+                    // next call to this function tries again.
+                    log.warn("error creating display link; using fallback rendering err={}", .{err});
+                    return;
+                };
+
+                self.display_link = result;
+                log.info("created display link", .{});
+                break :display_link result;
+            };
+
+            if (display_id) |id| display_link.setDisplay(id);
+
             const should_run =
                 // Non-visible windows never vsync
                 self.visible and
-                // Only vsync if we have cell changes or animation
-                (self.cells_rebuilt or self.animationWake() != null);
+                // Only vsync if we have cell or image changes or animation
+                (self.cells_rebuilt or
+                    self.images_rebuilt or
+                    self.animationWake() != null);
 
-            if (should_run) {
-                if (!display_link.isRunning()) {
-                    display_link.start() catch {};
-                }
-            } else {
-                display_link.stop() catch {};
-            }
+            display_link.setRunning(should_run);
         }
 
         /// Set the new font grid.
@@ -1760,6 +1978,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 frame.grayscale_modified = 0;
                 frame.color_modified = 0;
             };
+            if (self.verify_state) |*frame| {
+                frame.grayscale_modified = 0;
+                frame.color_modified = 0;
+            }
 
             // Get our metrics from the grid. This doesn't require a lock because
             // the metrics are never recalculated.
@@ -1833,6 +2055,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 links: terminal.RenderState.CellSet,
                 mouse: renderer.State.Mouse,
                 preedit: ?renderer.State.Preedit,
+                prediction: ?renderer.predict.Overlay,
                 scrollbar: terminal.Scrollbar,
                 overlay_features: []const Overlay.Feature,
                 smooth_scroll_y_px: f64,
@@ -1857,6 +2080,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // If we're in a synchronized output state, we pause all rendering.
                 if (state.terminal.modes.get(.synchronized_output)) {
                     log.debug("synchronized output started, skipping render", .{});
+                    // ROOTSHELL-PREDICT (id=generic-prediction-sync): no
+                    // deadline wakes while paused; the resuming update
+                    // recomputes it.
+                    self.prediction_next_ns = null;
                     return;
                 }
 
@@ -1881,6 +2108,55 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     state.smooth_scroll_y_px = 0;
                     state.smooth_scroll_active = false;
                 }
+
+                // ROOTSHELL-PREDICT (id=generic-prediction-frame): judge
+                // typing predictions against the terminal and build this
+                // frame's overlay. Rows the old or new overlay touch are
+                // re-copied after beginUpdate below.
+                const prediction: renderer.predict.Frame = prediction: {
+                    const engine = state.prediction orelse {
+                        self.prediction_next_ns = null;
+                        break :prediction .{ .overlay = null, .refresh_rows = &.{}, .next_deadline_ns = null };
+                    };
+                    const now: std.Io.Timestamp = .now(global.io(), .awake);
+                    const f = engine.frame(
+                        arena_alloc,
+                        state.terminal,
+                        @intCast(@max(0, now.nanoseconds)),
+                    );
+                    self.prediction_next_ns = f.next_deadline_ns;
+                    break :prediction f;
+                };
+
+                // Advance any running Kitty graphics animations to the
+                // frame due now, and remember when the next frame is
+                // due (as an absolute deadline, see animationWake) so
+                // the renderer thread can schedule a wakeup for it.
+                //
+                // This runs before the render state update. Advancing
+                // a frame gives the image a new generation, so the
+                // update then reports placements with the new frame,
+                // and the frame is uploaded and drawn right away.
+                self.kitty_animation_next_ms = next: {
+                    // Likely case: we have no kitty images, so do nothing.
+                    const storage = &state.terminal.screens.active.kitty_images;
+                    if (storage.images.count() == 0) break :next null;
+
+                    const now: std.Io.Timestamp = .now(global.io(), .awake);
+                    const base = self.kitty_animation_clock orelse base: {
+                        self.kitty_animation_clock = now;
+                        break :base now;
+                    };
+                    const now_ms: u64 = @intCast(@divTrunc(
+                        base.durationTo(now).nanoseconds,
+                        std.time.ns_per_ms,
+                    ));
+                    const delay = storage.animationTick(
+                        global.io(),
+                        now_ms,
+                    ) orelse break :next null;
+                    break :next now_ms + delay;
+                };
 
                 const smooth_scroll_y_px = @max(0, state.smooth_scroll_y_px);
                 const smooth_scroll_active = state.smooth_scroll_active;
@@ -1924,6 +2200,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     const need: u32 = (bottom_region + cell_h - 1) / cell_h + 2;
                     break :rows @intCast(@min(@max(need, 2), 255));
                 };
+                // ROOTSHELL: with a top inset (e.g. a display's rounded
+                // corner) the grid starts below it, and the scrollback above
+                // the viewport fills the whole region above the first row,
+                // at rest and while scrolling.
+                const above_rows: terminal.size.CellCountInt = rows: {
+                    const cell_h = self.size.cell.height;
+                    if (state.top_inset_px == 0 or cell_h == 0) break :rows 0;
+                    const need: u32 = (self.size.padding.top + cell_h - 1) / cell_h;
+                    break :rows @intCast(@min(need, 255));
+                };
                 // Begin the update of our terminal state. Work that
                 // doesn't require terminal access (e.g. style
                 // denormalization) is deferred to the endUpdate call
@@ -1932,8 +2218,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 try self.terminal_state.beginUpdateExtraRows(
                     self.alloc,
                     state.terminal,
+                    above_rows,
                     extra_rows,
                 );
+
+                // ROOTSHELL-PREDICT (id=generic-prediction-refresh): restore
+                // rows the overlay changed from page memory. Overlay rows are
+                // active coordinates, valid only while the viewport is at the
+                // bottom; otherwise the viewport moved and was fully re-copied.
+                if (prediction.refresh_rows.len > 0 and
+                    state.terminal.screens.active.viewportIsBottom())
+                {
+                    const vp_start = self.terminal_state.viewportStart();
+                    const dirties = self.terminal_state.row_data.items(.dirty);
+                    for (prediction.refresh_rows) |y| {
+                        const idx = vp_start + y;
+                        if (idx >= dirties.len or dirties[idx]) continue;
+                        try self.terminal_state.rebuildViewportRow(self.alloc, idx);
+                    }
+                }
 
                 // ROOTSHELL-REDACT: refresh the non-dirty rows of any
                 // partially-dirty soft-wrap chain from page memory so
@@ -1961,41 +2264,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :preedit try p.clone(arena_alloc);
                 };
 
-                // Advance any running Kitty graphics animations to the
-                // frame due now, and remember when the next frame is
-                // due (as an absolute deadline, see animationWake) so
-                // the renderer thread can schedule a wakeup for it.
-                // This must happen before the dirty check below:
-                // advancing a frame marks the image state dirty.
-                self.kitty_animation_next_ms = next: {
-                    // Likely case: we have no kitty images, so do nothing.
-                    const storage = &state.terminal.screens.active.kitty_images;
-                    if (storage.images.count() == 0) break :next null;
-
-                    const now: std.Io.Timestamp = .now(global.io(), .awake);
-                    const base = self.kitty_animation_clock orelse base: {
-                        self.kitty_animation_clock = now;
-                        break :base now;
-                    };
-                    const now_ms: u64 = @intCast(@divTrunc(
-                        base.durationTo(now).nanoseconds,
-                        std.time.ns_per_ms,
-                    ));
-                    const delay = storage.animationTick(
-                        global.io(),
-                        now_ms,
-                    ) orelse break :next null;
-                    break :next now_ms + delay;
-                };
-
-                // If we have Kitty graphics data, we enter a SLOW SLOW SLOW path.
-                // We only do this if the Kitty image state is dirty meaning only if
-                // it changes.
-                //
-                // If we have any virtual references, we must also rebuild our
-                // kitty state on every frame because any cell change can move
-                // an image.
-                if (self.images.kittyRequiresUpdate(state.terminal)) {
+                // Rebuild our Kitty image placements when the placements
+                // or the images changed. The render state update above
+                // has already positioned every placement, so this is
+                // cheap. Most frames that only change text skip it.
+                if (self.images.kittyRequiresUpdate(
+                    state.terminal,
+                    &self.terminal_state,
+                )) {
                     // We need to grab the draw mutex since this updates
                     // our image state that drawFrame uses.
                     self.draw_mutex.lockUncancelable(global.io());
@@ -2003,11 +2279,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.images.kittyUpdate(
                         self.alloc,
                         state.terminal,
-                        .{
-                            .width = self.grid_metrics.cell_width,
-                            .height = self.grid_metrics.cell_height,
-                        },
+                        &self.terminal_state,
                     );
+                    self.images_rebuilt = true;
                 }
 
                 // Get our OSC8 links we're hovering if we have a mouse.
@@ -2041,6 +2315,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .links = links,
                     .mouse = state.mouse,
                     .preedit = preedit,
+                    .prediction = prediction.overlay,
                     .scrollbar = scrollbar,
                     .overlay_features = overlay_features,
                     .smooth_scroll_y_px = smooth_scroll_y_px,
@@ -2053,22 +2328,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // render state (e.g. rebuildCells).
             self.terminal_state.endUpdate();
 
+            // ROOTSHELL-PREDICT (id=generic-prediction-apply): draw typing
+            // predictions into the row copies. Before redaction so predicted
+            // text is masked like real text.
+            if (critical.prediction) |*p| p.apply(&self.terminal_state);
+
             // ROOTSHELL-REDACT: mask sensitive strings in the freshly
             // copied rows. This runs before the regex link pass below on
             // purpose: links must match the masked text so a redacted
             // email/URL is never highlighted as a link.
             if (self.redact) |*r| r.apply(&self.terminal_state, arena_alloc);
-
-            // Snap the smooth-scroll offset to a whole device pixel. The cell
-            // text shader samples the glyph atlas with nearest-neighbor
-            // filtering, so a fractional offset makes glyph-edge rows shimmer
-            // ("sparkle") as the value slides between texels frame to frame.
-            // Rounding keeps every frame pixel-aligned the way native platform
-            // scrolling renders, while staying smooth: one device pixel is well
-            // under a point at @2x/@3x. All three offset consumers (text, bg,
-            // image) read this single uniform, so they stay aligned.
-            const visual_y_px = critical.smooth_scroll_y_px - critical.rubber_band_y_px;
-            self.uniforms.smooth_scroll_offset = @round(@as(f32, @floatCast(visual_y_px)));
 
             // Outside the critical area we can update our links to contain
             // our regex results.
@@ -2109,7 +2378,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (self.search_selected_match) |m| {
                     self.terminal_state.updateHighlightsFlattened(
                         self.alloc,
-                        @intFromEnum(HighlightTag.search_match_selected),
+                        @backingInt(HighlightTag.search_match_selected),
                         &.{m.match},
                     ) catch |err| {
                         // Not a critical error, we just won't show highlights.
@@ -2120,7 +2389,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (self.search_matches) |m| {
                     self.terminal_state.updateHighlightsFlattened(
                         self.alloc,
-                        @intFromEnum(HighlightTag.search_match),
+                        @backingInt(HighlightTag.search_match),
                         m.matches,
                     ) catch |err| {
                         // Not a critical error, we just won't show highlights.
@@ -2153,6 +2422,28 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Store blink alpha for use in addCursor
                 self.cursor_blink_alpha = cursor_blink_alpha;
+
+                // ROOTSHELL: placements are viewport-relative; keep them on
+                // the viewport rows below any top inset overscan.
+                self.grid_row_shift = @intCast(self.terminal_state.viewportStart());
+                self.images.grid_row_shift = self.grid_row_shift;
+
+                // Snap the smooth-scroll offset to a whole device pixel. The cell
+                // text shader samples the glyph atlas with nearest-neighbor
+                // filtering, so a fractional offset makes glyph-edge rows shimmer
+                // ("sparkle") as the value slides between texels frame to frame.
+                // Rounding keeps every frame pixel-aligned the way native platform
+                // scrolling renders, while staying smooth: one device pixel is well
+                // under a point at @2x/@3x. All three offset consumers (text, bg,
+                // image) read this single uniform, so they stay aligned.
+                //
+                // ROOTSHELL: rows above the viewport (top inset) occupy the top of
+                // the cell grid, so the offset also lifts them above the padding.
+                // Set with the cells so a draw never pairs it with the old grid.
+                const above_px: f64 = @floatFromInt(self.grid_row_shift *
+                    self.grid_metrics.cell_height);
+                const visual_y_px = critical.smooth_scroll_y_px - critical.rubber_band_y_px + above_px;
+                self.uniforms.smooth_scroll_offset = @round(@as(f32, @floatCast(visual_y_px)));
 
                 // Build our GPU cells
                 var cursor_style = renderer.cursorStyle(&self.terminal_state, .{
@@ -2197,7 +2488,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // If we're on macOS and have glass styles, we remove
                 // the background opacity because the glass effect handles
                 // it.
-                if (comptime builtin.os.tag == .macos) switch (self.config.background_blur) {
+                if (comptime builtin.target.os.tag == .macos) switch (self.config.background_blur) {
                     .@"macos-glass-regular",
                     .@"macos-glass-clear",
                     => self.uniforms.bg_color[3] = 0,
@@ -2232,9 +2523,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             sync: bool,
         ) !void {
             // Everything that touches draw state happens under the draw
-            // mutex. The display link is synced only after the mutex is
-            // released; see `syncDisplayLink` for why it must never be
-            // called with the draw mutex held.
+            // mutex. The display link is synced after the mutex is
+            // released. It doesn't need the lock, and this keeps the
+            // critical section to just drawing.
             const sync_display_link = locked: {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
@@ -2248,9 +2539,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Returns true if the display link should be resynced once the
         /// draw mutex is released. This is only ever true on the no-redraw
-        /// path, which a sync draw never takes, so the main thread's sync
-        /// draws never touch the display link and `syncDisplayLink` stays
-        /// on the render thread.
+        /// path, which a sync draw never takes. Sync draws come from the
+        /// main thread, so this keeps `syncDisplayLink` on the render
+        /// thread as its contract requires.
         fn drawFrameLocked(
             self: *Self,
             sync: bool,
@@ -2286,6 +2577,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // chain. The app-thread display callback (layer bounds change)
             // and ghostty_surface_draw bypass Thread.drawFrame's gate.
             if (!self.visible) return false;
+            perfpkg.Counters.add(&self.perf.draws, 1);
 
             // ROOTSHELL-PRESENT: a backgrounded iOS app must never submit GPU
             // work. The lease passes to frameCompleted once the frame commits.
@@ -2322,46 +2614,128 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Mac Catalyst Core Animation calls display() often enough that
             // including it means constant redundant redraws.
             const shader_animation_active = self.shaderAnimationActive();
+            // UIKit drives scroll frames. Keep a pending final redraw, but
+            // don't start the display link for a trail we're about to erase.
+            const scrolling = self.scrollActive();
+
+            // ROOTSHELL-DAMAGE: the screen may not show the last frame.
+            if (self.damage_invalid.swap(false, .monotonic)) self.damage.markFull();
+
+            // ROOTSHELL-DAMAGE: rebuilt cells that came out the same as the
+            // last committed frame need no new frame.
+            const cells_changed = self.cells_rebuilt and !self.frameUnchanged();
+            const skipped = self.cells_rebuilt and !cells_changed;
+            if (skipped) {
+                self.cells_rebuilt = false;
+                perfpkg.Counters.add(&self.perf.frames_skipped, 1);
+            }
+
             const needs_redraw =
                 size_changed or
                 swap_chain_rebuilt or
-                self.cells_rebuilt or
+                cells_changed or
+                self.images_rebuilt or
                 shader_animation_active or
                 self.kitty_animation_next_ms != null;
 
             // Display-link idle-pause. Only render-thread draws participate:
             // sync == true means an app-thread caller (resize or explicit draw)
             // drove this draw, and those must not toggle the link.
-            if (comptime builtin.os.tag == .ios or
-                builtin.os.tag == .maccatalyst or
-                builtin.os.tag == .visionos)
+            if (comptime builtin.target.os.tag == .ios or
+                builtin.target.os.tag == .maccatalyst or
+                builtin.target.os.tag == .visionos)
             {
                 if (!sync) self.reconcileLinkIdleLocked(
                     needs_redraw,
-                    shader_animation_active,
+                    self.damageIsSmall(size_changed or swap_chain_rebuilt),
+                    shader_animation_active and !(scrolling and self.cursor_effect != .none),
+                    scrolling,
                 );
             }
 
             if (!needs_redraw) {
+                // ROOTSHELL-PERF: a skipped frame claims the screen is current.
+                if (skipped and perfpkg.flags().verify) {
+                    self.verifyAgainstFullRedraw(&swap_chain.frames[swap_chain.frame_index].target);
+                }
+
                 // Ask our caller to resync the display link once the draw
                 // mutex is released, because we can probably pause the
                 // display link at this point.
                 return true;
             }
+            // ROOTSHELL-DAMAGE: an image change can touch any row.
+            if (self.images_rebuilt) self.damage.markFull();
+
             self.cells_rebuilt = false;
+            self.images_rebuilt = false;
 
             // Wait for a frame to be available.
             const frame = swap_chain.nextFrame();
             errdefer swap_chain.releaseFrame();
+            // ROOTSHELL-DAMAGE: a frame that failed part way is not trusted.
+            errdefer self.invalidateDamage();
             // log.debug("drawing frame index={}", .{swap_chain.frame_index});
 
             // ROOTSHELL: frame_sema only tracks the GPU; Core Animation can
             // still be showing this surface when draws outpace the display.
             // Drawing into it then tears. Bounded so a held surface can't wedge.
             if (comptime @hasField(Target, "surface")) {
-                var waited_us: u32 = 0;
-                while (frame.target.surface.isInUse() and waited_us < 50_000) : (waited_us += 500) {
-                    std.Io.sleep(global.io(), .fromMicroseconds(500), .awake) catch break;
+                // ROOTSHELL: note how long each surface has been in use. The
+                // display lets go of a surface once newer frames are shown, so
+                // one that stays busy while another has been freed is held by
+                // something else. macOS does this: it keeps the source of the
+                // latest view snapshot in use until the next snapshot is
+                // taken, long after the snapshot itself is gone.
+                const now_ns: i64 = now: {
+                    const now: std.Io.Timestamp = .now(global.io(), .awake);
+                    break :now @intCast(now.nanoseconds);
+                };
+                const target_index: usize = swap_chain.frame_index;
+                var another_is_free = false;
+                for (&swap_chain.frames, 0..) |*other, i| {
+                    if (other.target.surface.isInUse()) {
+                        if (self.surface_busy_since_ns[i] == 0) self.surface_busy_since_ns[i] = now_ns;
+                    } else {
+                        self.surface_busy_since_ns[i] = 0;
+                        if (i != target_index) another_is_free = true;
+                    }
+                }
+
+                // Held that way it never comes back, so replace it rather than
+                // wait for it on every lap of the swap chain.
+                const busy_since = self.surface_busy_since_ns[target_index];
+                var retire = busy_since != 0 and
+                    now_ns - busy_since > surface_held_ms * std.time.ns_per_ms and
+                    another_is_free;
+
+                if (!retire) {
+                    var waited_us: u32 = 0;
+                    while (frame.target.surface.isInUse() and waited_us < 50_000) : (waited_us += 500) {
+                        std.Io.sleep(global.io(), .fromMicroseconds(500), .awake) catch break;
+                    }
+
+                    // Freed during the wait: its next time in use is a new spell.
+                    if (!frame.target.surface.isInUse()) self.surface_busy_since_ns[target_index] = 0;
+
+                    // Backstop for a surface held too recently to tell above.
+                    // Not when the draw before also ran out the wait: then
+                    // nothing is being released (display asleep) and a new
+                    // surface would be held as well.
+                    const waited_out = waited_us >= 50_000 and frame.target.surface.isInUse();
+                    retire = waited_out and !self.surface_guard_waited_out;
+                    self.surface_guard_waited_out = waited_out;
+                } else {
+                    self.surface_guard_waited_out = false;
+                }
+
+                if (retire) {
+                    const fresh = try self.api.initTarget(frame.target.width, frame.target.height);
+                    // Whatever holds the old surface may still read its pixels.
+                    frame.target.deinitStillInUse();
+                    frame.target = fresh;
+                    frame.damage.markFull();
+                    self.surface_busy_since_ns[target_index] = 0;
                 }
             }
 
@@ -2424,47 +2798,69 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try self.uploadBackgroundImage();
 
             // Update per-frame custom shader uniforms.
-            try self.updateCustomShaderUniformsForFrame();
+            try self.updateCustomShaderUniformsForFrame(scrolling);
+
+            // Keep the scratch textures for the next move, but draw straight
+            // into the target whenever the effect has nothing to contribute.
+            const shader_state: ?*CustomShaderState = if (self.has_custom_shaders and
+                cursorEffectNeedsPass(self.cursor_effect, scrolling, self.cursor_animation_active))
+                &frame.custom_shader_state.?
+            else
+                null;
 
             // Setup our frame data
-            try frame.uniforms.sync(&.{self.uniforms});
-            try frame.cells_bg.sync(self.cells.bg_cells);
-            const fg_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
+            const fg_count = try self.syncFrameData(frame);
 
-            // If our background image buffer has changed, sync it.
-            if (frame.bg_image_buffer_modified != self.bg_image_buffer_modified) {
-                try frame.bg_image_buffer.sync(&.{self.bg_image_buffer});
-
-                frame.bg_image_buffer_modified = self.bg_image_buffer_modified;
-            }
-
-            // If our font atlas changed, sync the texture data
-            texture: {
-                const modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
-                if (modified <= frame.grayscale_modified) break :texture;
-                self.font_grid.lock.lockSharedUncancelable(global.io());
-                defer self.font_grid.lock.unlockShared(global.io());
-                frame.grayscale_modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
-                try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale);
-            }
-            texture: {
-                const modified = self.font_grid.atlas_color.modified.load(.monotonic);
-                if (modified <= frame.color_modified) break :texture;
-                self.font_grid.lock.lockSharedUncancelable(global.io());
-                defer self.font_grid.lock.unlockShared(global.io());
-                frame.color_modified = self.font_grid.atlas_color.modified.load(.monotonic);
-                try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
-            }
+            // ROOTSHELL-DAMAGE: fold what changed since the last frame into
+            // every surface, then redraw only what this one is missing. A
+            // frame with images, a background image, an overlay or custom
+            // shaders always redraws in full, and so does the frame after.
+            //
+            // Checked again here: a frame can fail while this one waited for
+            // its surface, and that surface may be the one it left undefined.
+            if (self.damage_invalid.swap(false, .monotonic)) self.damage.markFull();
+            for (&swap_chain.frames) |*f| f.damage.merge(&self.damage);
+            const layered = self.hasLayeredContent();
+            var span_buf: [damagepkg.max_spans]damagepkg.Span = undefined;
+            const strips: ?[]const damagepkg.Span = strips: {
+                if (comptime !has_strips) break :strips null;
+                if (perfpkg.flags().no_partial) break :strips null;
+                if (layered) break :strips null;
+                const drawn = frame.drawn_uniforms orelse break :strips null;
+                if (!uniformsMatchExceptCursor(drawn, self.uniforms)) break :strips null;
+                break :strips frame.damage.spans(&span_buf);
+            };
+            frame.damage.clear();
+            frame.drawn_uniforms = self.uniforms;
+            self.drawn_uniforms = self.uniforms;
+            self.drawn_target_config = self.target_config_modified;
+            if (layered) self.damage.markFull() else self.damage.clear();
 
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
             // Keep pending cursor work on any preparation/encoding failure.
             // Retire it only after complete has submitted the successful frame.
             var frame_encoded = false;
+            // ROOTSHELL-PERF: what this frame covers, counted once committed.
+            var drawn: DrawnStats = .{
+                .rows = self.cells.size.rows,
+                .pixels = @as(u64, self.size.screen.width) * self.size.screen.height,
+            };
             defer {
                 // Every committed frame reaches frameCompleted, which ends the lease.
                 presentation_lease_handed_off = true;
-                frame_ctx.complete(sync);
+                // ROOTSHELL-PRESENT: a revoked frame is dropped uncommitted.
+                const completed = frame_ctx.complete(sync);
+                const committed = if (@TypeOf(completed) == bool) completed else true;
+                if (committed and frame_encoded) {
+                    perfpkg.Counters.add(&self.perf.frames, 1);
+                    perfpkg.Counters.add(&self.perf.frames_partial, @intFromBool(drawn.partial));
+                    perfpkg.Counters.add(&self.perf.rows_drawn, drawn.rows);
+                    perfpkg.Counters.add(&self.perf.pixels_drawn, drawn.pixels);
+
+                    // ROOTSHELL-PERF: the reference frame queues behind this one.
+                    if (perfpkg.flags().verify) self.verifyAgainstFullRedraw(&frame.target);
+                }
                 self.cursor_animation_active = cursorAnimationPendingAfterFrame(
                     self.cursor_animation_active,
                     self.cursor_animation_duration,
@@ -2473,9 +2869,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 );
             }
 
-            {
+            const drew_strips = if (comptime has_strips) drew: {
+                const spans = strips orelse break :drew false;
+                // ROOTSHELL-DAMAGE: keep the target's pixels and redraw the
+                // damaged rows only.
                 var pass = frame_ctx.renderPass(&.{.{
-                    .target = if (frame.custom_shader_state) |state|
+                    .target = .{ .target = frame.target },
+                }});
+                defer pass.complete();
+                drawn = self.drawStrips(&pass, frame, spans);
+                break :drew true;
+            } else false;
+
+            if (!drew_strips) {
+                var pass = frame_ctx.renderPass(&.{.{
+                    .target = if (shader_state) |state|
                         .{ .texture = state.back_texture }
                     else
                         .{ .target = frame.target },
@@ -2483,99 +2891,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }});
                 defer pass.complete();
 
-                // First we draw our background image, if we have one.
-                // The bg image shader also draws the main bg color.
-                //
-                // Otherwise, if we don't have a background image, we
-                // draw the background color by itself in its own step.
-                //
-                // NOTE: We don't use the clear_color for this because that
-                //       would require us to do color space conversion on the
-                //       CPU-side. In the future when we have utilities for
-                //       that we should remove this step and use clear_color.
-
-                if (self.bg_image) |img| switch (img) {
-                    .ready => |texture| pass.step(.{
-                        .pipeline = self.shaders.pipelines.bg_image,
-                        .uniforms = frame.uniforms.buffer,
-                        .buffers = &.{frame.bg_image_buffer.buffer},
-                        .textures = &.{texture},
-                        .draw = .{ .type = .triangle, .vertex_count = 3 },
-                    }),
-                    else => {},
-                } else {
-                    pass.step(.{
-                        .pipeline = self.shaders.pipelines.bg_color,
-                        .uniforms = frame.uniforms.buffer,
-                        .buffers = &.{ null, frame.cells_bg.buffer },
-                        .draw = .{ .type = .triangle, .vertex_count = 3 },
-                    });
-                }
-
-                // Then we draw any kitty images that need
-                // to be behind text AND cell backgrounds.
-                self.images.draw(
-                    &self.api,
-                    self.shaders.pipelines.image,
-                    &pass,
-                    .kitty_below_bg,
-                );
-
-                // Then we draw any opaque cell backgrounds.
-                pass.step(.{
-                    .pipeline = self.shaders.pipelines.cell_bg,
-                    .uniforms = frame.uniforms.buffer,
-                    .buffers = &.{ null, frame.cells_bg.buffer },
-                    .draw = .{ .type = .triangle, .vertex_count = 3 },
-                });
-
-                // Kitty images between cell backgrounds and text.
-                self.images.draw(
-                    &self.api,
-                    self.shaders.pipelines.image,
-                    &pass,
-                    .kitty_below_text,
-                );
-
-                // Text.
-                pass.step(.{
-                    .pipeline = self.shaders.pipelines.cell_text,
-                    .uniforms = frame.uniforms.buffer,
-                    .buffers = &.{
-                        frame.cells.buffer,
-                        frame.cells_bg.buffer,
-                    },
-                    .textures = &.{
-                        frame.grayscale,
-                        frame.color,
-                    },
-                    .draw = .{
-                        .type = .triangle_strip,
-                        .vertex_count = 4,
-                        .instance_count = fg_count,
-                    },
-                });
-
-                // Kitty images in front of text.
-                self.images.draw(
-                    &self.api,
-                    self.shaders.pipelines.image,
-                    &pass,
-                    .kitty_above_text,
-                );
-
-                // Debug overlay. We do this before any custom shader state
-                // because our debug overlay is aligned with the grid.
-                if (self.overlay != null) self.images.draw(
-                    &self.api,
-                    self.shaders.pipelines.image,
-                    &pass,
-                    .overlay,
-                );
+                self.drawFullPass(&pass, frame, fg_count);
             }
 
             // If we have custom shaders, then we render them.
-            if (frame.custom_shader_state) |*state| {
+            if (shader_state) |state| {
                 // Sync our uniforms.
                 try state.uniforms.sync(&.{self.custom_shader_uniforms});
 
@@ -2610,6 +2930,354 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return false;
         }
 
+        /// Copy the current cells, uniforms and font atlases into a frame's
+        /// GPU resources. Returns the number of text cells.
+        fn syncFrameData(self: *Self, frame: *FrameState) !usize {
+            // Setup our frame data
+            try frame.uniforms.sync(&.{self.uniforms});
+            try frame.cells_bg.sync(self.cells.bg_cells);
+            const fg_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
+
+            // If our background image buffer has changed, sync it.
+            if (frame.bg_image_buffer_modified != self.bg_image_buffer_modified) {
+                try frame.bg_image_buffer.sync(&.{self.bg_image_buffer});
+
+                frame.bg_image_buffer_modified = self.bg_image_buffer_modified;
+            }
+
+            // If our font atlas changed, sync the texture data
+            texture: {
+                const modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
+                if (modified <= frame.grayscale_modified) break :texture;
+                self.font_grid.lock.lockSharedUncancelable(global.io());
+                defer self.font_grid.lock.unlockShared(global.io());
+                frame.grayscale_modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
+                try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale);
+            }
+            texture: {
+                const modified = self.font_grid.atlas_color.modified.load(.monotonic);
+                if (modified <= frame.color_modified) break :texture;
+                self.font_grid.lock.lockSharedUncancelable(global.io());
+                defer self.font_grid.lock.unlockShared(global.io());
+                frame.color_modified = self.font_grid.atlas_color.modified.load(.monotonic);
+                try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
+            }
+
+            return fg_count;
+        }
+
+        /// The steps of a full redraw of the cell grid and everything
+        /// layered with it, into a cleared pass.
+        fn drawFullPass(
+            self: *Self,
+            pass: *RenderPass,
+            frame: *const FrameState,
+            fg_count: usize,
+        ) void {
+            // First we draw our background image, if we have one.
+            // The bg image shader also draws the main bg color.
+            //
+            // Otherwise, if we don't have a background image, we
+            // draw the background color by itself in its own step.
+            //
+            // NOTE: We don't use the clear_color for this because that
+            //       would require us to do color space conversion on the
+            //       CPU-side. In the future when we have utilities for
+            //       that we should remove this step and use clear_color.
+
+            if (self.bg_image) |img| switch (img) {
+                .ready => |texture| pass.step(.{
+                    .pipeline = self.shaders.pipelines.bg_image,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{frame.bg_image_buffer.buffer},
+                    .textures = &.{texture},
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                }),
+                else => {},
+            } else {
+                pass.step(.{
+                    .pipeline = self.shaders.pipelines.bg_color,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{ null, frame.cells_bg.buffer },
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                });
+            }
+
+            // Then we draw any kitty images that need
+            // to be behind text AND cell backgrounds.
+            self.images.draw(
+                &self.api,
+                self.shaders.pipelines.image,
+                pass,
+                .kitty_below_bg,
+            );
+
+            // Then we draw any opaque cell backgrounds.
+            pass.step(.{
+                .pipeline = self.shaders.pipelines.cell_bg,
+                .uniforms = frame.uniforms.buffer,
+                .buffers = &.{ null, frame.cells_bg.buffer },
+                .draw = .{ .type = .triangle, .vertex_count = 3 },
+            });
+
+            // Kitty images between cell backgrounds and text.
+            self.images.draw(
+                &self.api,
+                self.shaders.pipelines.image,
+                pass,
+                .kitty_below_text,
+            );
+
+            // Text.
+            pass.step(.{
+                .pipeline = self.shaders.pipelines.cell_text,
+                .uniforms = frame.uniforms.buffer,
+                .buffers = &.{
+                    frame.cells.buffer,
+                    frame.cells_bg.buffer,
+                },
+                .textures = &.{
+                    frame.grayscale,
+                    frame.color,
+                },
+                .draw = .{
+                    .type = .triangle_strip,
+                    .vertex_count = 4,
+                    .instance_count = fg_count,
+                },
+            });
+
+            // Kitty images in front of text.
+            self.images.draw(
+                &self.api,
+                self.shaders.pipelines.image,
+                pass,
+                .kitty_above_text,
+            );
+
+            // Debug overlay. We do this before any custom shader state
+            // because our debug overlay is aligned with the grid.
+            if (self.overlay != null) self.images.draw(
+                &self.api,
+                self.shaders.pipelines.image,
+                pass,
+                .overlay,
+            );
+        }
+
+        /// ROOTSHELL-PERF: the rows and target pixels one frame covers.
+        const DrawnStats = struct {
+            partial: bool = false,
+            rows: u64,
+            pixels: u64,
+        };
+
+        /// ROOTSHELL-DAMAGE: whether the graphics API can clip a pass and
+        /// draw a range of instances, which drawing in strips needs.
+        const has_strips = @hasDecl(RenderPass, "setScissor");
+
+        /// ROOTSHELL-DAMAGE: redraw strips of rows into a pass that kept
+        /// the target's pixels. Each strip gets the steps of a full frame in
+        /// the same order, clipped to the strip, so its pixels come out the
+        /// same as a full redraw. bg_color does not blend, so it also
+        /// erases what was there.
+        ///
+        /// Only frames without layered content are drawn this way.
+        fn drawStrips(
+            self: *Self,
+            pass: *RenderPass,
+            frame: *const FrameState,
+            spans: []const damagepkg.Span,
+        ) DrawnStats {
+            const rows: usize = self.cells.size.rows;
+            const lists = self.cells.fg_rows;
+
+            // Text cells are drawn in list order: the cursor's first list,
+            // each row, the cursor's last list. A strip only needs the rows
+            // whose glyphs can reach it, which is the strip's own rows plus
+            // the furthest any row overflows.
+            var max_below: usize = 0;
+            var max_above: usize = 0;
+            const prints_valid = self.row_prints_valid and
+                self.row_prints.len == rows and
+                lists.len == rows + 2;
+            if (prints_valid) for (self.row_prints) |print| {
+                max_below = @max(max_below, print.below);
+                max_above = @max(max_above, print.above);
+            };
+
+            var rows_drawn: u64 = 0;
+            var pixels_drawn: u64 = 0;
+            for (spans) |span| {
+                const strip = damagepkg.stripPixels(
+                    span,
+                    rows,
+                    self.grid_metrics.cell_height,
+                    @intFromFloat(self.uniforms.grid_padding[0]),
+                    self.size.padding.top,
+                    @intFromFloat(self.uniforms.smooth_scroll_offset),
+                    self.size.screen.height,
+                ) orelse continue;
+                pass.setScissor(0, strip.y, self.size.screen.width, strip.height);
+                rows_drawn += span.hi - span.lo + 1;
+                pixels_drawn += @as(u64, self.size.screen.width) * strip.height;
+
+                pass.step(.{
+                    .pipeline = self.shaders.pipelines.bg_color,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{ null, frame.cells_bg.buffer },
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                });
+                pass.step(.{
+                    .pipeline = self.shaders.pipelines.cell_bg,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{ null, frame.cells_bg.buffer },
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                });
+
+                // The lists to draw, as ranges of the frame's cell buffer.
+                const first_row: usize = if (prints_valid) @as(usize, span.lo) -| max_below else 0;
+                const last_row: usize = if (prints_valid) @min(span.hi + max_above, rows - 1) else rows - 1;
+                var ranges: [3]struct { start: usize, len: usize } = @splat(.{ .start = 0, .len = 0 });
+                var offset: usize = 0;
+                for (lists, 0..) |list, i| {
+                    const len = list.items.len;
+                    defer offset += len;
+                    const range = if (i == 0)
+                        &ranges[0]
+                    else if (i == rows + 1)
+                        &ranges[2]
+                    else if (i - 1 >= first_row and i - 1 <= last_row)
+                        &ranges[1]
+                    else
+                        continue;
+                    if (range.len == 0) range.start = offset;
+                    range.len += len;
+                }
+                for (ranges) |range| pass.step(.{
+                    .pipeline = self.shaders.pipelines.cell_text,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{
+                        frame.cells.buffer,
+                        frame.cells_bg.buffer,
+                    },
+                    .textures = &.{
+                        frame.grayscale,
+                        frame.color,
+                    },
+                    .draw = .{
+                        .type = .triangle_strip,
+                        .vertex_count = 4,
+                        .instance_count = range.len,
+                        .base_instance = range.start,
+                    },
+                });
+            }
+
+            return .{ .partial = true, .rows = rows_drawn, .pixels = pixels_drawn };
+        }
+
+        /// ROOTSHELL-PERF: bench check. Draw the current state in full into
+        /// a spare target and compare it, byte for byte, with `shown`: the
+        /// target just drawn in strips, or the one on screen when a frame
+        /// was skipped. Caller holds draw_mutex and a presentation lease.
+        fn verifyAgainstFullRedraw(self: *Self, shown: *const Target) void {
+            if (comptime !@hasDecl(GraphicsAPI, "beginOffscreenFrame")) return;
+            // Shader output depends on time.
+            if (self.has_custom_shaders) return;
+
+            const state: *FrameState = if (self.verify_state) |*v| v else state: {
+                self.verify_state = FrameState.init(self.api, false) catch return;
+                break :state &self.verify_state.?;
+            };
+            if (state.target.width != shown.width or
+                state.target.height != shown.height or
+                state.target_config_modified != self.target_config_modified)
+            {
+                state.resize(self.api, shown.width, shown.height) catch return;
+                state.target_config_modified = self.target_config_modified;
+            }
+            const fg_count = self.syncFrameData(state) catch return;
+
+            var offscreen = self.api.beginOffscreenFrame();
+            {
+                var pass = offscreen.renderPass(&.{.{
+                    .target = .{ .target = state.target },
+                    .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
+                }});
+                defer pass.complete();
+                self.drawFullPass(&pass, state, fg_count);
+            }
+            if (!offscreen.finish()) return;
+
+            // Counted only once both targets were drawn and read back.
+            const difference = state.target.firstDifference(shown) catch return;
+            perfpkg.Counters.add(&self.perf.verify_frames, 1);
+            if (difference) |diff| {
+                perfpkg.Counters.add(&self.perf.verify_mismatches, 1);
+                self.perf.verify_bad_x.store(diff.x, .monotonic);
+                self.perf.verify_bad_y.store(diff.y, .monotonic);
+                self.perf.verify_bad_rows.store(diff.rows, .monotonic);
+                log.err("render verify: target differs from a full redraw first=({},{}) rows={} want={x} got={x}", .{
+                    diff.x, diff.y, diff.rows, diff.want, diff.got,
+                });
+            }
+        }
+
+        /// ROOTSHELL-DAMAGE: true when the cells just rebuilt would draw
+        /// the same pixels as the last committed frame.
+        fn frameUnchanged(self: *const Self) bool {
+            if (perfpkg.flags().no_damage_skip) return false;
+            if (!self.damage.isEmpty()) return false;
+            if (self.hasLayeredContent()) return false;
+            if (self.reinitialize_shaders) return false;
+            if (self.drawn_target_config != self.target_config_modified) return false;
+            const drawn = self.drawn_uniforms orelse return false;
+            return std.meta.eql(drawn, self.uniforms);
+        }
+
+        /// ROOTSHELL-DAMAGE: true when the frame about to be drawn changes
+        /// only a few rows of the last one.
+        fn damageIsSmall(self: *const Self, target_changed: bool) bool {
+            if (target_changed or self.images_rebuilt) return false;
+            if (self.kitty_animation_next_ms != null) return false;
+            if (self.damage.full or self.hasLayeredContent()) return false;
+            const drawn = self.drawn_uniforms orelse return false;
+            if (!uniformsMatchExceptCursor(drawn, self.uniforms)) return false;
+            const rows: usize = self.cells.size.rows;
+            return self.damage.count() <= @max(2, rows / link_small_damage_divisor);
+        }
+
+        /// ROOTSHELL-DAMAGE: content drawn outside the cell grid's own
+        /// steps. Frames with any of it always redraw in full.
+        fn hasLayeredContent(self: *const Self) bool {
+            // Conservatively count overlays as layered even during scroll,
+            // so the first frame afterwards restores the whole overlay.
+            return (self.has_custom_shaders and cursorEffectNeedsPass(self.cursor_effect, false, self.cursor_animation_active)) or
+                self.overlay != null or
+                self.bg_image != null or
+                self.images.kitty_placements.items.len > 0 or
+                self.images.overlay_placements.items.len > 0;
+        }
+
+        /// ROOTSHELL-DAMAGE: the cursor uniforms only affect the cursor's
+        /// rows, which noteDamage tracks. Any other difference is global.
+        fn uniformsMatchExceptCursor(a: shaderpkg.Uniforms, b: shaderpkg.Uniforms) bool {
+            var x = a;
+            var y = b;
+            inline for (.{ &x, &y }) |u| {
+                u.cursor_pos = .{ 0, 0 };
+                u.cursor_color = .{ 0, 0, 0, 0 };
+                u.bools.cursor_wide = false;
+            }
+            return std.meta.eql(x, y);
+        }
+
+        /// ROOTSHELL-DAMAGE: the next frame redraws in full. Any thread.
+        pub fn invalidateDamage(self: *Self) void {
+            self.damage_invalid.store(true, .monotonic);
+        }
+
         // Callback from the graphics API when a frame is completed.
         pub fn frameCompleted(
             self: *Self,
@@ -2627,6 +3295,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }, .{ .forever = {} });
             }
 
+            // ROOTSHELL-DAMAGE: a failed frame left its target undefined.
+            // Before the release below: teardown waits on that semaphore,
+            // and may free the renderer as soon as it is posted.
+            if (health != .healthy) self.invalidateDamage();
+
             // Always release our semaphore. The swap chain is
             // guaranteed to exist here: it is only torn down after
             // waiting for all in-flight frames to complete, and this
@@ -2641,6 +3314,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// ROOTSHELL-PRESENT: the graphics API dropped an encoded frame
         /// uncommitted because presentation was revoked. Health is unchanged.
         pub fn frameCancelled(self: *Self) void {
+            // ROOTSHELL-DAMAGE: the target was never drawn.
+            self.invalidateDamage();
             self.swap_chain.?.releaseFrame();
             renderer.presentation.endSubmit();
         }
@@ -2769,8 +3444,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.font_shaper_cache.deinit(self.alloc);
             self.font_shaper_cache = font_shaper_cache;
 
-            // Set our new minimum contrast
-            self.uniforms.min_contrast = config.min_contrast;
+            // The row builder replaces the binary shader fallback when enabled.
+            self.uniforms.min_contrast = if (config.improve_text_contrast) 1 else config.min_contrast;
+            self.contrast_cache = .{ .target = @max(4.5, config.min_contrast) };
 
             // Set our new color space and blending
             self.uniforms.bools.use_display_p3 = config.colorspace == .@"display-p3";
@@ -2788,7 +3464,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (comptime @hasDecl(GraphicsAPI, "setHDRBoost")) {
                 if (self.api.hdr_boost) {
                     self.uniforms.bools.use_linear_blending = true;
-                    self.uniforms.bools.use_linear_correction = true;
+                    self.uniforms.bools.use_linear_correction = config.blending != .linear;
                 }
             }
 
@@ -2912,12 +3588,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.api.setHDRBoost(want);
 
                 // The extended-linear float target has no hardware sRGB
-                // write-encode, so while boosted we emit linear light
-                // (linear-corrected keeps text weight ~native). When not boosted,
-                // restore the user's configured blending exactly.
+                // write-encode. Keep raw linear blending when requested and
+                // use weight correction for Native and Linear Corrected.
+                // Restore the exact SDR mode when the boost ends.
                 if (want) {
                     self.uniforms.bools.use_linear_blending = true;
-                    self.uniforms.bools.use_linear_correction = true;
+                    self.uniforms.bools.use_linear_correction = self.config.blending != .linear;
                 } else {
                     self.uniforms.bools.use_linear_blending = self.config.blending.isLinear();
                     self.uniforms.bools.use_linear_correction = self.config.blending == .@"linear-corrected";
@@ -2971,12 +3647,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             ).add(self.size.padding);
 
             // Setup our uniforms
-            self.uniforms.projection_matrix = math.ortho2d(
+            self.uniforms.projection_matrix = @bitCast(math.ortho2d(
                 -1 * @as(f32, @floatFromInt(self.size.padding.left)),
                 @floatFromInt(terminal_size.width + self.size.padding.right),
                 @floatFromInt(terminal_size.height + self.size.padding.bottom),
                 -1 * @as(f32, @floatFromInt(self.size.padding.top)),
-            );
+            ));
             self.uniforms.grid_padding = .{
                 @floatFromInt(blank.top),
                 @floatFromInt(blank.right),
@@ -3112,13 +3788,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Cursor style
             const cursor_style: renderer.CursorStyle = .fromTerminal(self.terminal_state.cursor.visual_style);
             uniforms.previous_cursor_style = uniforms.current_cursor_style;
-            uniforms.current_cursor_style = @as(i32, @intFromEnum(cursor_style));
+            uniforms.current_cursor_style = @as(i32, @backingInt(cursor_style));
+        }
+
+        /// Rebase without scheduling a trail. A pending animation still
+        /// needs this clean frame to be submitted before it can retire.
+        fn resetCursorTrail(self: *Self) void {
+            const uniforms = &self.custom_shader_uniforms;
+            uniforms.previous_cursor = uniforms.current_cursor;
+            uniforms.previous_cursor_color = uniforms.current_cursor_color;
+            if (self.cursor_animation_duration) |duration| {
+                uniforms.cursor_change_time = uniforms.time - duration - 0.001;
+            }
         }
 
         /// Update per-frame custom shader uniforms.
         ///
         /// This should be called exactly once per frame, inside `drawFrame`.
-        fn updateCustomShaderUniformsForFrame(self: *Self) !void {
+        fn updateCustomShaderUniformsForFrame(self: *Self, scrolling: bool) !void {
             // We only need to do this if we have custom shaders.
             if (!self.has_custom_shaders) return;
 
@@ -3156,6 +3843,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 0,
             };
 
+            const suppress_trail = scrolling and self.cursor_effect != .none;
             if (self.cells.getCursorGlyph()) |cursor| {
                 const cursor_width: f32 = @floatFromInt(cursor.glyph_size[0]);
                 const cursor_height: f32 = @floatFromInt(cursor.glyph_size[1]);
@@ -3165,9 +3853,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     cursor.grid_pos[0] * cell.width + padding.left,
                 );
                 // Top edge, relative to the top of the
-                // screen, of the cell the cursor is in.
+                // screen, of the cell the cursor is in. Grid rows above the
+                // viewport (top inset) don't count.
                 var pixel_y: f32 = @floatFromInt(
-                    cursor.grid_pos[1] * cell.height + padding.top,
+                    (cursor.grid_pos[1] -| self.grid_row_shift) * cell.height + padding.top,
                 );
 
                 // If +Y is up in our shaders, we need to flip the coordinate
@@ -3213,29 +3902,34 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     @as(f32, @floatFromInt(cursor.color[3])) / 255.0,
                 };
 
-                const cursor_changed: bool =
-                    !std.meta.eql(new_cursor, uniforms.current_cursor) or
-                    !std.meta.eql(cursor_color, uniforms.current_cursor_color);
-
-                if (cursor_changed) {
-                    uniforms.previous_cursor = uniforms.current_cursor;
+                const moved = !std.meta.eql(new_cursor, uniforms.current_cursor);
+                const color_changed = !std.meta.eql(cursor_color, uniforms.current_cursor_color);
+                if (moved or color_changed) {
                     uniforms.previous_cursor_color = uniforms.current_cursor_color;
-                    uniforms.current_cursor = new_cursor;
                     uniforms.current_cursor_color = cursor_color;
-                    if (cursorAnimationMayStart(self.config.custom_shader_animation, self.focused)) {
+                }
+
+                // Blinking changes the glyph alpha, but doesn't move a trail.
+                if (moved or (self.cursor_effect == .none and color_changed)) {
+                    uniforms.previous_cursor = uniforms.current_cursor;
+                    uniforms.current_cursor = new_cursor;
+                    const has_origin = self.cursor_effect == .none or uniforms.previous_cursor[3] > 0;
+                    if (!suppress_trail and has_origin and
+                        cursorAnimationMayStart(self.config.custom_shader_animation, self.focused))
+                    {
                         uniforms.cursor_change_time = uniforms.time;
                         self.cursor_animation_active = self.cursor_animation_duration != null;
-                    } else {
-                        // Damage in an unfocused preview must not create a
-                        // partial trail or extend a tail already finishing.
-                        uniforms.previous_cursor = new_cursor;
-                        uniforms.previous_cursor_color = cursor_color;
-                        if (self.cursor_animation_duration) |duration| {
-                            uniforms.cursor_change_time = uniforms.time - duration - 0.001;
-                        }
+                    } else if (!suppress_trail) {
+                        self.resetCursorTrail();
                     }
                 }
+            } else if (suppress_trail) {
+                // A cursor that left the viewport has no valid trail origin.
+                uniforms.current_cursor = @splat(0);
             }
+
+            // Rebase even if the glyph didn't change (e.g. rubber banding).
+            if (suppress_trail) self.resetCursorTrail();
 
             // Completion of a finite effect is recorded after frame submission.
             // Updating uniforms alone must never consume its final redraw.
@@ -3349,6 +4043,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 new_size.columns = state.cols;
                 try self.cells.resize(self.alloc, new_size);
 
+                // ROOTSHELL-DAMAGE: one fingerprint per row. The grid has
+                // already changed size, so a failure here must not abort:
+                // noteDamage reads a wrong length as full damage.
+                self.row_prints_valid = false;
+                if (self.alloc.realloc(self.row_prints, new_size.rows)) |prints| {
+                    self.row_prints = prints;
+                } else |_| {}
+
                 // Update our uniforms accordingly, otherwise
                 // our background cells will be out of place.
                 self.uniforms.grid_size = .{ new_size.columns, new_size.rows };
@@ -3380,6 +4082,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // working terminal state, even if incorrect.
             errdefer comptime unreachable;
 
+            // ROOTSHELL-DAMAGE: the rows rebuilt below, to compare afterwards.
+            var touched: TouchedRows = .empty;
+
             // Get our row data from our state
             const row_data = state.row_data.slice();
             const row_raws = row_data.items(.raw);
@@ -3397,6 +4102,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.cells.size.rows,
             );
 
+            // ROOTSHELL: grid rows are row_data indices. Rows above the
+            // viewport (top inset) come first; uncaptured ones stay blank.
+            const vp_start: terminal.size.CellCountInt = @intCast(state.viewportStart());
+            const row_start: usize = @min(state.rowDataRange().start, row_len);
+
             // Determine our x/y range for preedit. We don't want to render anything
             // here because we will render the preedit separately.
             const preedit_range: ?PreeditRange = if (preedit) |preedit_v| preedit: {
@@ -3409,26 +4119,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // If our preedit row isn't dirty then we don't need the
                 // preedit range. This also avoids an issue later where we
                 // unconditionally add preedit cells when this is set.
-                if (!rebuild and !row_dirty[cursor_vp.y]) break :preedit null;
+                if (!rebuild and !row_dirty[vp_start + cursor_vp.y]) break :preedit null;
 
                 const range = preedit_v.range(
                     cursor_vp.x,
                     state.cols - 1,
                 );
                 break :preedit .{
-                    .y = @intCast(cursor_vp.y),
+                    .y = vp_start + @as(terminal.size.CellCountInt, @intCast(cursor_vp.y)),
                     .x = .{ range.start, range.end },
                     .cp_offset = range.cp_offset,
                 };
             } else null;
 
             for (
-                0..,
-                row_raws[0..row_len],
-                row_cells[0..row_len],
-                row_dirty[0..row_len],
-                row_selection[0..row_len],
-                row_highlights[0..row_len],
+                row_start..,
+                row_raws[row_start..row_len],
+                row_cells[row_start..row_len],
+                row_dirty[row_start..row_len],
+                row_selection[row_start..row_len],
+                row_highlights[row_start..row_len],
             ) |y_usize, row, *cells, *dirty, selection, *highlights| {
                 const y: terminal.size.CellCountInt = @intCast(y_usize);
 
@@ -3438,6 +4148,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                     // Clear the cells if the row is dirty
                     self.cells.clear(y);
+                    if (y < damagepkg.max_rows) touched.set(y);
                 }
 
                 // Unmark the dirty state in our render state.
@@ -3476,7 +4187,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const cursor_vp = state.cursor.viewport orelse break :cursor;
                 const cursor_style: terminal.Style = cursor_style: {
                     const cells = state.row_data.items(.cells);
-                    const cell = cells[cursor_vp.y].get(cursor_vp.x);
+                    const cell = cells[vp_start + cursor_vp.y].get(cursor_vp.x);
                     break :cursor_style if (cell.raw.hasStyling())
                         cell.style
                     else
@@ -3547,7 +4258,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                             .narrow, .spacer_head, .wide => cursor_vp.x,
                             .spacer_tail => cursor_vp.x -| 1,
                         },
-                        @intCast(cursor_vp.y),
+                        @intCast(vp_start + cursor_vp.y),
                     };
 
                     self.uniforms.bools.cursor_wide = switch (wide) {
@@ -3617,13 +4328,134 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
             }
 
+            // ROOTSHELL-DAMAGE: after the cursor and preedit, which add cells.
+            self.noteDamage(rebuild, &touched);
+
             // Update that our cells rebuilt
             self.cells_rebuilt = true;
+            perfpkg.Counters.add(&self.perf.updates, 1);
 
             // Log some things
             // log.debug("rebuildCells complete cached_runs={}", .{
             //     self.font_shaper_cache.count(),
             // });
+        }
+
+        const TouchedRows = std.StaticBitSet(damagepkg.max_rows);
+
+        /// ROOTSHELL-DAMAGE: compare the rows just rebuilt, and the cursor,
+        /// with what was built before, and record what really changed. A
+        /// row rewritten with the same content is not damage.
+        fn noteDamage(self: *Self, rebuild: bool, touched: *const TouchedRows) void {
+            const rows: usize = self.cells.size.rows;
+            if (rows != self.row_prints.len or
+                rows + 2 != self.cells.fg_rows.len or
+                rows > damagepkg.max_rows or
+                perfpkg.flags().no_tracking)
+            {
+                // Rows drawn from here on are not fingerprinted.
+                self.row_prints_valid = false;
+                self.damage.markFull();
+                return;
+            }
+
+            if (rebuild or !self.row_prints_valid) {
+                self.row_prints_valid = true;
+                for (self.row_prints, 0..) |*print, y| print.* = self.rowPrint(y);
+                self.cursor_print = self.cursorPrint();
+                self.damage.markFull();
+                return;
+            }
+
+            var it = touched.iterator(.{});
+            while (it.next()) |y| {
+                if (y >= rows) break;
+                const old = self.row_prints[y];
+                const new = self.rowPrint(y);
+                self.row_prints[y] = new;
+                if (std.meta.eql(old, new)) continue;
+                new.damage(old, y, rows, &self.damage);
+            }
+
+            // The cursor moves and blinks without dirtying a row.
+            const old = self.cursor_print;
+            const new = self.cursorPrint();
+            self.cursor_print = new;
+            if (!std.meta.eql(old, new)) {
+                if (old.rows) |span| self.damage.mark(span.lo, span.hi, rows);
+                if (new.rows) |span| self.damage.mark(span.lo, span.hi, rows);
+            }
+        }
+
+        /// The bytes of a text cell that hold data. The rest is padding,
+        /// which is not initialized and must stay out of the hash.
+        const cell_text_data_len = len: {
+            const T = shaderpkg.CellText;
+            const len = @offsetOf(T, "bools") + @sizeOf(@FieldType(T, "bools"));
+            assert(len == 30);
+            break :len len;
+        };
+
+        /// Folds one text cell into a row's fingerprint.
+        fn printCell(
+            self: *const Self,
+            hasher: *std.hash.Wyhash,
+            print: *damagepkg.Fingerprint,
+            cell: *const shaderpkg.CellText,
+        ) void {
+            hasher.update(std.mem.asBytes(cell)[0..cell_text_data_len]);
+
+            // The quad as the vertex shader places it, relative to its row.
+            const cell_height = self.grid_metrics.cell_height;
+            const top = @as(i64, cell_height) - cell.bearings[1];
+            print.extend(top, top + cell.glyph_size[1], cell_height);
+        }
+
+        fn rowPrint(self: *const Self, y: usize) damagepkg.Fingerprint {
+            const cols: usize = self.cells.size.columns;
+            var hasher: std.hash.Wyhash = .init(0);
+            hasher.update(std.mem.sliceAsBytes(self.cells.bg_cells[y * cols ..][0..cols]));
+            var print: damagepkg.Fingerprint = .{};
+            for (self.cells.fg_rows[y + 1].items) |*cell| self.printCell(&hasher, &print, cell);
+            print.hash = hasher.final();
+            return print;
+        }
+
+        /// The cursor's own cells, the uniforms that recolor the glyph under
+        /// it, and the rows either one reaches.
+        fn cursorPrint(self: *const Self) CursorPrint {
+            const rows: usize = self.cells.size.rows;
+            var hasher: std.hash.Wyhash = .init(0);
+            var lo: usize = std.math.maxInt(usize);
+            var hi: usize = 0;
+
+            for ([_]usize{ 0, rows + 1 }) |list| {
+                for (self.cells.fg_rows[list].items) |*cell| {
+                    var print: damagepkg.Fingerprint = .{};
+                    self.printCell(&hasher, &print, cell);
+                    const y: usize = cell.grid_pos[1];
+                    lo = @min(lo, y -| print.above);
+                    hi = @max(hi, y + print.below);
+                }
+            }
+
+            const pos = self.uniforms.cursor_pos;
+            if (pos[1] < rows) {
+                hasher.update(std.mem.asBytes(&pos));
+                hasher.update(std.mem.asBytes(&self.uniforms.cursor_color));
+                hasher.update(&.{@intFromBool(self.uniforms.bools.cursor_wide)});
+                const print = self.row_prints[pos[1]];
+                lo = @min(lo, @as(usize, pos[1]) -| print.above);
+                hi = @max(hi, @as(usize, pos[1]) + print.below);
+            }
+
+            return .{
+                .hash = hasher.final(),
+                .rows = if (lo > hi) null else .{
+                    .lo = @intCast(@min(lo, damagepkg.max_rows - 1)),
+                    .hi = @intCast(@min(hi, damagepkg.max_rows - 1)),
+                },
+            };
         }
 
         fn rebuildRow(
@@ -3684,7 +4516,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // visible on this viewport.
                 .cursor_x = cursor_x: {
                     const vp = state.cursor.viewport orelse break :cursor_x null;
-                    if (vp.y != y) break :cursor_x null;
+                    if (state.viewportStart() + vp.y != y) break :cursor_x null;
                     break :cursor_x vp.x;
                 },
             };
@@ -3793,7 +4625,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         if (x_compare >= hl.range[0] and
                             x_compare <= hl.range[1])
                         {
-                            const tag: HighlightTag = @enumFromInt(hl.tag);
+                            const tag: HighlightTag = @fromBackingInt(hl.tag);
                             break :selected switch (tag) {
                                 .search_match => .search,
                                 .search_match_selected => .search_selected,
@@ -3858,7 +4690,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         bg_style,
                 };
 
-                const fg = fg: {
+                var fg = fg: {
                     // Our happy-path non-selection background color
                     // is our style or our configured defaults.
                     const final_bg = bg_style orelse state.colors.background;
@@ -3894,10 +4726,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
 
                 // Foreground alpha for this cell.
-                const alpha: u8 = if (style.flags.faint) self.config.faint_opacity else 255;
+                const original_alpha: u8 = if (style.flags.faint) self.config.faint_opacity else 255;
+                var alpha = original_alpha;
 
                 // Set the cell's background color.
-                {
+                const cell_bg_alpha = blk: {
                     const rgb = bg orelse state.colors.background;
 
                     // Determine our background alpha. If we have transparency configured
@@ -3932,7 +4765,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.cells.bgCell(y, x).* = .{
                         rgb.r, rgb.g, rgb.b, bg_alpha,
                     };
-                }
+                    break :blk bg_alpha;
+                };
 
                 // If the invisible flag is set on this cell then we
                 // don't need to render any foreground elements, so
@@ -3950,9 +4784,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // an underline, in which case use a double underline to
                 // distinguish them.
                 const underline: terminal.Attribute.Underline = underline: {
-                    if (links.contains(.{
+                    // Links use viewport rows; rows above it have none.
+                    if (y >= state.viewportStart() and links.contains(.{
                         .x = @intCast(x),
-                        .y = @intCast(y),
+                        .y = @intCast(y - state.viewportStart()),
                     })) {
                         break :underline if (style.flags.underline == .single)
                             .double
@@ -3962,15 +4797,34 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :underline style.flags.underline;
                 };
 
+                // Resolve after selection, inversion and concealment. Keep
+                // decoration colors in sync, except for explicit SGR 58 ink.
+                if (self.config.improve_text_contrast and contrast.eligible(cell.codepoint())) {
+                    const space: contrast.Space = .{
+                        // The shader flag also means "skip conversion" on
+                        // an sRGB target. Use the source primaries here.
+                        .p3 = self.config.colorspace == .@"display-p3",
+                        .linear_blend = self.uniforms.bools.use_linear_blending,
+                    };
+                    const effective_bg = space.composite(.{
+                        .rgb = bg orelse state.colors.background,
+                        .alpha = cell_bg_alpha,
+                    }, state.colors.background);
+                    const ink = self.contrast_cache.resolve(.{ .rgb = fg, .alpha = alpha }, effective_bg, space);
+                    fg = ink.rgb;
+                    alpha = ink.alpha;
+                }
+
                 // We draw underlines first so that they layer underneath text.
                 // This improves readability when a colored underline is used
                 // which intersects parts of the text (descenders).
+                const underline_color = if (underline != .none) style.underlineColor(&state.colors.palette) else null;
                 if (underline != .none) self.addUnderline(
                     @intCast(x),
                     @intCast(y),
                     underline,
-                    style.underlineColor(&state.colors.palette) orelse fg,
-                    alpha,
+                    underline_color orelse fg,
+                    if (underline_color != null) original_alpha else alpha,
                 ) catch |err| {
                     log.warn(
                         "error adding underline to cell, will be invalid x={} y={}, err={}",
@@ -4095,7 +4949,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const render = try self.font_grid.renderGlyph(
                 self.alloc,
                 font.sprite_index,
-                @intFromEnum(sprite),
+                @backingInt(sprite),
                 .{
                     .cell_width = 1,
                     .grid_metrics = self.grid_metrics,
@@ -4126,7 +4980,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const render = try self.font_grid.renderGlyph(
                 self.alloc,
                 font.sprite_index,
-                @intFromEnum(font.Sprite.overline),
+                @backingInt(font.Sprite.overline),
                 .{
                     .cell_width = 1,
                     .grid_metrics = self.grid_metrics,
@@ -4157,7 +5011,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const render = try self.font_grid.renderGlyph(
                 self.alloc,
                 font.sprite_index,
-                @intFromEnum(font.Sprite.strikethrough),
+                @backingInt(font.Sprite.strikethrough),
                 .{
                     .cell_width = 1,
                     .grid_metrics = self.grid_metrics,
@@ -4285,7 +5139,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :render self.font_grid.renderGlyph(
                         self.alloc,
                         font.sprite_index,
-                        @intFromEnum(sprite),
+                        @backingInt(sprite),
                         .{
                             .cell_width = if (wide) 2 else 1,
                             .grid_metrics = self.grid_metrics,
@@ -4336,7 +5190,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.cells.setCursor(.{
                 .atlas = .grayscale,
                 .bools = .{ .is_cursor_glyph = true },
-                .grid_pos = .{ x, cursor_vp.y },
+                .grid_pos = .{ x, @intCast(self.terminal_state.viewportStart() + cursor_vp.y) },
                 .color = .{ cursor_color.r, cursor_color.g, cursor_color.b, alpha },
                 .glyph_pos = .{ render.glyph.atlas_x, render.glyph.atlas_y },
                 .glyph_size = .{ render.glyph.width, render.glyph.height },
@@ -4414,6 +5268,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
     };
 }
 
+test "cursor shader bypass during scroll and between moves" {
+    const expect = std.testing.expect;
+    try expect(cursorEffectNeedsPass(.none, true, false));
+    try expect(cursorEffectNeedsPass(.none, false, false));
+    try expect(!cursorEffectNeedsPass(.trail, true, true));
+    try expect(!cursorEffectNeedsPass(.overlay, true, false));
+    try expect(!cursorEffectNeedsPass(.trail, false, false));
+    try expect(cursorEffectNeedsPass(.trail, false, true));
+    try expect(cursorEffectNeedsPass(.overlay, false, false));
+}
+
 test "custom shader animation activity policy" {
     const expect = std.testing.expect;
 
@@ -4469,4 +5334,8 @@ test "cursor shader tail survives focus loss until final submission" {
     try expect(!cursorAnimationPendingAfterFrame(false, 0.2, 0, true));
     try expect(!customShaderAnimationActive(true, false, false, .true, true));
     try expect(!cursorAnimationPendingAfterFrame(true, null, 0, true));
+}
+
+test {
+    _ = contrast;
 }

@@ -100,11 +100,24 @@ tmux_mutex: std.Io.Mutex = .init,
 /// message and the pipe read otherwise race to tmux_mutex in either order).
 tmux_reset_pending: std.atomic.Value(bool) = .init(false),
 
+/// ROOTSHELL-TMUX (id=termio-tmux-link-lost-barrier): the same barrier for
+/// `ghostty_surface_tmux_link_lost`. Drained late, the message would reset the
+/// client that already announced itself on the next connection.
+tmux_link_lost_pending: std.atomic.Value(bool) = .init(false),
+
 /// Preferred tmux window for the pending full reset. `maxInt(usize)` means the
 /// legacy no-preference behavior. Published before tmux_reset_pending so the
 /// read-side reset barrier observes a coherent request.
 /// ROOTSHELL-TMUX (id=termio-tmux-reset-priority)
 tmux_reset_preferred_window: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+
+/// ROOTSHELL (id=termio-output-parsed-bytes): how many bytes of backend output
+/// processOutput has applied so far. An embedder that writes the output itself
+/// compares this with its own count to learn that everything it wrote has been
+/// parsed, without sending a query through the stream. Bytes that reach the
+/// terminal are counted while renderer_state.mutex is still held, so once the
+/// count covers a byte, anyone who then takes that mutex sees its effect.
+output_parsed_bytes: std.atomic.Value(u64) = .init(0),
 
 /// Last time the cursor was reset. This is used to prevent message
 /// flooding with cursor resets.
@@ -511,6 +524,10 @@ pub inline fn queueWrite(
     try self.backend.queueWrite(self.alloc, td, data, linefeed);
 }
 
+pub inline fn armPredictionReceipt(self: *Termio, noted_ns: u64) void {
+    self.backend.armPredictionReceipt(noted_ns);
+}
+
 /// Update the configuration.
 pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !void {
     // The remainder of this function is modifying terminal state or
@@ -534,12 +551,16 @@ pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !voi
     // unlocked-io flag keeps its sends on the bounded no-unlock paths —
     // unlocking/relocking the renderer mutex while holding tmux_mutex would
     // violate the lock order (id=streamhandler-unlocked-io).
+    // ROOTSHELL-TMUX (id=streamhandler-suppress-gateway-reports): read under
+    // tmux_mutex, after the handler may have torn the viewer down.
+    var report_color_scheme = true;
     if (comptime StreamHandler.tmux_enabled) {
         self.tmux_mutex.lockUncancelable(global.io());
         defer self.tmux_mutex.unlock(global.io());
         self.terminal_stream.handler.tmux_unlocked_io = true;
         defer self.terminal_stream.handler.tmux_unlocked_io = false;
         self.terminal_stream.handler.changeConfig(&self.config);
+        report_color_scheme = !self.terminal_stream.handler.suppressPtyReportForTmuxGateway("color scheme");
     } else {
         self.terminal_stream.handler.changeConfig(&self.config);
     }
@@ -596,6 +617,19 @@ pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !voi
     self.terminal.setKittyGraphicsSizeLimit(self.alloc, config.image_storage_limit);
     self.terminal.setKittyGraphicsLoadingLimits(.allWithTempDir(global.tmpDirPath()));
 
+    // The config could have changed any of our colors so update mode 2031.
+    // This is written directly rather than queued as a color_scheme_report
+    // message because we're on the io thread, the only reader of our
+    // mailbox: if the mailbox were full, queueing would wait forever.
+    // A tmux pane is not told here: the embedder's color scheme delivery
+    // already reports once per change (colorSchemeCallbackForced), and a
+    // reload that leaves the scheme alone is no appearance event.
+    if (report_color_scheme and self.backend != .tmux) {
+        self.colorSchemeReportLocked(td, false) catch |err| {
+            log.warn("error sending color scheme report err={}", .{err});
+        };
+    }
+
     // SurfaceRelayWriter uses a blocking app-mailbox push. Release the renderer
     // mutex before reporting colors so a full queue cannot deadlock against the
     // app thread while it waits for this same renderer. ROOTSHELL-TMUX
@@ -624,13 +658,21 @@ pub fn resize(
     self.size = size;
     const grid_size = size.grid();
 
-    // Update the size of our pty.
-    try self.backend.resize(grid_size, size.terminal());
+    // ROOTSHELL-TMUX (id=apprt-relay-writer): a tmux pane relays its
+    // resize-pane through the gateway with a mailbox send that may wait, on
+    // the promise that no mutex is held. The redraw it causes is parsed into
+    // the viewer-owned terminal, so the lock below would not order it anyway.
+    if (self.backend == .tmux) try self.backend.resize(grid_size, size.terminal());
 
     // Enter the critical area that we want to keep small
     {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
+
+        // Resizing the pty can immediately wake the shell with SIGWINCH.
+        // Hold the same lock used by processOutput before notifying it, so
+        // its redraw cannot be parsed against the old terminal dimensions.
+        if (self.backend != .tmux) try self.backend.resize(grid_size, size.terminal());
 
         // Update the size of our terminal state
         try self.terminal.resize(
@@ -725,24 +767,33 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
 
+        // Tmux renders the viewer's pane, not the relay's internal terminal.
+        // On ordinary surfaces these are the same terminal.
+        const t = self.renderer_state.terminal;
+
         // If we're on the alternate screen, we do not clear. Since this is an
         // emulator-level screen clear, this messes up the running programs
         // knowledge of where the cursor is and causes rendering issues. So,
         // for alt screen, we do nothing.
-        if (self.terminal.screens.active_key == .alternate) return;
+        if (t.screens.active_key == .alternate) return;
 
         // Clear our selection
-        self.terminal.screens.active.clearSelection();
-
-        // Clear our scrollback
-        if (history) self.terminal.eraseDisplay(.scrollback, false);
+        t.screens.active.clearSelection();
 
         // If we're not at a prompt, we just delete above the cursor.
-        if (!self.terminal.cursorIsAtPrompt()) {
-            if (self.terminal.screens.active.cursor.y > 0) {
-                self.terminal.screens.active.eraseActive(
-                    self.terminal.screens.active.cursor.y - 1,
+        if (!t.cursorIsAtPrompt()) {
+            // Clear our scrollback
+            if (history) t.eraseDisplay(.scrollback, false);
+
+            if (t.screens.active.cursor.y > 0) {
+                t.screens.active.eraseActive(
+                    t.screens.active.cursor.y - 1,
                 );
+                if (self.backend == .tmux) {
+                    if (self.backend.tmux.viewer_pane) |pane| {
+                        pane.primary_locally_cleared = true;
+                    }
+                }
             }
 
             // Clear all Kitty graphics state for this screen. This copies
@@ -751,10 +802,10 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
             // graphics that are placed above the cursor or if it deletes
             // all of them. We delete all of them for now but if this behavior
             // isn't fully correct we should fix this later.
-            self.terminal.screens.active.kitty_images.delete(
-                self.terminal.io(),
-                self.terminal.screens.active.alloc,
-                &self.terminal,
+            t.screens.active.kitty_images.delete(
+                t.io(),
+                t.screens.active.alloc,
+                t,
                 .{ .all = true },
             );
 
@@ -763,16 +814,36 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
 
         // At a prompt, we want to first fully clear the screen, and then after
         // send a FF (0x0C) to the shell so that it can repaint the screen.
-        // Mark the current row as a not a prompt so we can properly
-        // clear the full screen in the next eraseDisplay call.
-        // TODO: fix this
-        // self.terminal.markSemanticPrompt(.command);
-        // assert(!self.terminal.cursorIsAtPrompt());
-        self.terminal.eraseDisplay(.complete, false);
+        //
+        // Here a complete erase scrolls the screen into the scrollback
+        // rather than erasing it (see Terminal.eraseDisplay), so the
+        // scrollback must be erased after the screen. Erasing it first
+        // would leave the screen behind in the scrollback.
+        t.eraseDisplay(.complete, false);
+        if (history) t.eraseDisplay(.scrollback, false);
     }
 
     // If we reached here it means we're at a prompt, so we send a form-feed.
     try self.queueWrite(td, &[_]u8{0x0C}, false);
+}
+
+test "clearScreen preserves the current line on an ordinary terminal" {
+    const testing = std.testing;
+    var mutex: std.Io.Mutex = .init;
+    var state: renderer.State = undefined;
+    var io: Termio = undefined;
+    io.backend = .{ .pipe = undefined };
+    io.terminal = try terminalpkg.Terminal.init(testing.io, testing.allocator, .{ .cols = 20, .rows = 3 });
+    defer io.terminal.deinit(testing.allocator);
+    state.mutex = &mutex;
+    state.terminal = &io.terminal;
+    io.renderer_state = &state;
+    var td: ThreadData = undefined;
+    try io.terminal.printString("previous\ncurrent");
+    try io.clearScreen(&td, true);
+    const visible = try io.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(visible);
+    try testing.expectEqualStrings("current", visible);
 }
 
 /// Scroll the viewport
@@ -838,7 +909,13 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
         h.tmuxDbgReadEnter(buf.len);
         defer h.tmuxDbgReadDone(buf.len);
 
-        const rest = self.processOutputTmuxPrefix(buf) orelse return;
+        // Control-mode bytes never touch this surface's terminal.
+        // ROOTSHELL (id=termio-output-parsed-bytes)
+        const rest = self.processOutputTmuxPrefix(buf) orelse {
+            _ = self.output_parsed_bytes.fetchAdd(buf.len, .monotonic);
+            return;
+        };
+        _ = self.output_parsed_bytes.fetchAdd(buf.len - rest.len, .monotonic);
 
         var messaged = false;
         {
@@ -911,6 +988,16 @@ fn processOutputTmuxPrefix(self: *Termio, buf: []const u8) ?[]const u8 {
         h.tmuxDbgReadSite(.awaiting_gateway_lock, 0);
         self.tmux_mutex.lockUncancelable(global.io());
         h.tmuxDbgReadSite(.parsing, 0);
+
+        // Consumed even when unhooked, or it would hit the next gateway.
+        // ROOTSHELL-TMUX (id=termio-tmux-link-lost-barrier)
+        if (self.tmux_link_lost_pending.load(.monotonic) and
+            self.tmux_link_lost_pending.cmpxchgStrong(true, false, .acquire, .monotonic) == null)
+        {
+            h.tmux_unlocked_io = true;
+            defer h.tmux_unlocked_io = false;
+            h.tmuxLinkLost();
+        }
 
         // Post-force-exit drain: swallow the wedged control backlog up to the
         // %exit + ST boundary (or budget/deadline) before normal processing.
@@ -1004,26 +1091,9 @@ fn processOutputTmuxPrefix(self: *Termio, buf: []const u8) ?[]const u8 {
 
 /// Process output from readdata but the lock is already held.
 fn processOutputLocked(self: *Termio, buf: []const u8) void {
-    // Schedule a render. We can call this first because we have the lock.
-    self.terminal_stream.handler.queueRender() catch unreachable;
-
-    // Whenever a character is typed, we ensure the cursor is in the
-    // non-blink state so it is rendered if visible. If we're under
-    // HEAVY read load, we don't want to send a ton of these so we
-    // use a timer under the covers
-    const now = std.Io.Timestamp.now(global.io(), .awake);
-    cursor_reset: {
-        if (self.last_cursor_reset) |last| {
-            if (last.durationTo(now).toMilliseconds() <= 500) {
-                break :cursor_reset;
-            }
-        }
-
-        self.last_cursor_reset = now;
-        _ = self.renderer_mailbox.push(global.io(), .{
-            .reset_cursor_blink = {},
-        }, .{ .instant = {} });
-    }
+    // ROOTSHELL (id=nonvisual-output): the handler sets this for any action
+    // that can change what is drawn.
+    self.terminal_stream.handler.visual_output = false;
 
     // If we have an inspector, we enter SLOW MODE because we need to
     // process a byte at a time alternating between the inspector handler
@@ -1045,9 +1115,41 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
         self.terminal_stream.nextSlice(buf);
     }
 
-    // Terminal content changed on this exact surface. The surface-level
-    // pending bit makes this O(1) and coalesces bursts before the app drains.
-    self.surface_mailbox.contentChanged();
+    // ROOTSHELL (id=termio-output-parsed-bytes)
+    _ = self.output_parsed_bytes.fetchAdd(buf.len, .monotonic);
+
+    // ROOTSHELL (id=nonvisual-output): a chunk that only set the title, pwd
+    // or progress drew nothing, so skip the frame, the cursor reset and the
+    // content edge. We still hold the lock, so waking the renderer here is
+    // the same as upstream waking it before the parse.
+    if (self.terminal_stream.handler.visual_output or
+        self.renderer_state.inspector != null)
+    {
+        // Schedule a render.
+        self.terminal_stream.handler.queueRender() catch unreachable;
+
+        // Whenever a character is typed, we ensure the cursor is in the
+        // non-blink state so it is rendered if visible. If we're under
+        // HEAVY read load, we don't want to send a ton of these so we
+        // use a timer under the covers
+        const now = std.Io.Timestamp.now(global.io(), .awake);
+        cursor_reset: {
+            if (self.last_cursor_reset) |last| {
+                if (last.durationTo(now).toMilliseconds() <= 500) {
+                    break :cursor_reset;
+                }
+            }
+
+            self.last_cursor_reset = now;
+            _ = self.renderer_mailbox.push(global.io(), .{
+                .reset_cursor_blink = {},
+            }, .{ .instant = {} });
+        }
+
+        // Terminal content changed on this exact surface. The surface-level
+        // pending bit makes this O(1) and coalesces bursts before the app drains.
+        self.surface_mailbox.contentChanged();
+    }
 
     // If our stream handling caused messages to be sent to the mailbox
     // thread, then we need to wake it up so that it processes them.
@@ -1077,12 +1179,6 @@ pub fn colorSchemeReport(
     force: bool,
     explicit_same_scheme: bool,
 ) !void {
-    const scheme: terminalpkg.device_status.ColorScheme =
-        switch (self.system_color_scheme.load(.monotonic)) {
-            .light => .light,
-            .dark => .dark,
-        };
-
     // A tmux child queueWrite crosses SurfaceRelayWriter's blocking app
     // mailbox. Never make that hop while holding the renderer mutex: the app
     // thread can be waiting for this mutex while it is the only consumer able
@@ -1097,26 +1193,31 @@ pub fn colorSchemeReport(
             self.renderer_state.mutex.unlock(global.io());
             if (!subscribed) return;
         }
-        self.backend.tmux.reportColorScheme(scheme, explicit_same_scheme);
+        self.backend.tmux.reportColorScheme(self.colorScheme(), explicit_same_scheme);
         return;
     }
 
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
+    try self.colorSchemeReportLocked(td, force);
+}
+
+/// The surface's effective color scheme.
+fn colorScheme(self: *const Termio) terminalpkg.device_status.ColorScheme {
+    return switch (self.system_color_scheme.load(.monotonic)) {
+        .light => .light,
+        .dark => .dark,
+    };
+}
+
+/// Not for the tmux backend, whose writes must not happen under the lock.
+fn colorSchemeReportLocked(self: *Termio, td: *ThreadData, force: bool) !void {
     if (!force and !self.renderer_state.terminal.modes.get(.report_color_scheme)) {
         return;
     }
-    try self.queueColorSchemeReport(td, scheme);
-}
-
-fn queueColorSchemeReport(
-    self: *Termio,
-    td: *ThreadData,
-    scheme: terminalpkg.device_status.ColorScheme,
-) !void {
     var buf: [terminalpkg.device_status.max_color_scheme_report_encode_size]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buf);
-    try terminalpkg.device_status.encodeColorSchemeReport(&writer, scheme);
+    try terminalpkg.device_status.encodeColorSchemeReport(&writer, self.colorScheme());
     try self.queueWrite(td, writer.buffered(), false);
 }
 

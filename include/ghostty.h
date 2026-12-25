@@ -54,6 +54,22 @@ typedef SSIZE_T ssize_t;
 #endif
 #endif
 
+// Pointers in this header are non-null unless marked otherwise, so importers
+// such as Swift can enforce it. GHOSTTY_NULLABLE marks a pointer that may be
+// null. GHOSTTY_NULL_UNSPECIFIED marks a field of a struct that callers
+// zero-initialize before libghostty fills it in. GHOSTTY_NONNULL is only needed
+// for nested pointers, which the default doesn't cover.
+#if defined(__clang__)
+  #define GHOSTTY_NONNULL _Nonnull
+  #define GHOSTTY_NULLABLE _Nullable
+  #define GHOSTTY_NULL_UNSPECIFIED _Null_unspecified
+  #pragma clang assume_nonnull begin
+#else
+  #define GHOSTTY_NONNULL
+  #define GHOSTTY_NULLABLE
+  #define GHOSTTY_NULL_UNSPECIFIED
+#endif
+
 // Return the terminal display-cell width for a Unicode codepoint.
 // Values match Ghostty core width handling: -1 invalid/control, 0 combining, 1 narrow, 2 wide.
 GHOSTTY_API int8_t ghostty_simd_codepoint_width(uint32_t codepoint);
@@ -93,9 +109,9 @@ typedef struct {
 // The payload for completing a clipboard read request. See
 // ghostty_surface_complete_clipboard_request.
 typedef struct {
-  const ghostty_clipboard_content_s *contents;
+  const ghostty_clipboard_content_s *GHOSTTY_NULLABLE contents;
   size_t contents_len;
-  const char *const *available;
+  const char *const GHOSTTY_NONNULL *GHOSTTY_NULLABLE available;
   size_t available_len;
   bool confirmed;
   bool remember;
@@ -105,11 +121,11 @@ typedef struct {
 // completion contents plus the information shown in the permission
 // prompt. See ghostty_runtime_confirm_read_clipboard_cb.
 typedef struct {
-  const ghostty_clipboard_content_s *contents;
+  const ghostty_clipboard_content_s *GHOSTTY_NULLABLE contents;
   size_t contents_len;
-  const char *const *available;
+  const char *const GHOSTTY_NONNULL *GHOSTTY_NULLABLE available;
   size_t available_len;
-  const char *name;
+  const char *GHOSTTY_NULLABLE name;
   bool can_remember;
 } ghostty_clipboard_confirm_s;
 
@@ -397,7 +413,7 @@ typedef struct {
   ghostty_input_mods_e mods;
   ghostty_input_mods_e consumed_mods;
   uint32_t keycode;
-  const char* text;
+  const char* GHOSTTY_NULLABLE text;
   uint32_t unshifted_codepoint;
   bool composing;
 } ghostty_input_key_s;
@@ -445,7 +461,7 @@ typedef struct {
 } ghostty_diagnostic_s;
 
 typedef struct {
-  const char* ptr;
+  const char* GHOSTTY_NULLABLE ptr;
   uintptr_t len;
   bool sentinel;
 } ghostty_string_s;
@@ -455,7 +471,7 @@ typedef struct {
   double tl_px_y;
   uint32_t offset_start;
   uint32_t offset_len;
-  const char* text;
+  const char* GHOSTTY_NULL_UNSPECIFIED text;
   uintptr_t text_len;
 } ghostty_text_s;
 
@@ -491,11 +507,11 @@ typedef struct {
 } ghostty_env_var_s;
 
 typedef struct {
-  void* nsview;
+  void* GHOSTTY_NULLABLE nsview;
 } ghostty_platform_macos_s;
 
 typedef struct {
-  void* uiview;
+  void* GHOSTTY_NULLABLE uiview;
 } ghostty_platform_ios_s;
 
 typedef union {
@@ -512,14 +528,14 @@ typedef enum {
 typedef struct {
   ghostty_platform_e platform_tag;
   ghostty_platform_u platform;
-  void* userdata;
+  void* GHOSTTY_NULLABLE userdata;
   double scale_factor;
   float font_size;
-  const char* working_directory;
-  const char* command;
-  ghostty_env_var_s* env_vars;
+  const char* GHOSTTY_NULLABLE working_directory;
+  const char* GHOSTTY_NULLABLE command;
+  ghostty_env_var_s* GHOSTTY_NULLABLE env_vars;
   size_t env_var_count;
-  const char* initial_input;
+  const char* GHOSTTY_NULLABLE initial_input;
   bool wait_after_command;
   bool use_external_io;
   bool initially_visible;
@@ -539,7 +555,7 @@ typedef struct {
 
 // config.Path
 typedef struct {
-  const char* path;
+  const char* GHOSTTY_NULL_UNSPECIFIED path;
   bool optional;
 } ghostty_config_path_s;
 
@@ -552,13 +568,13 @@ typedef struct {
 
 // config.ColorList
 typedef struct {
-  const ghostty_config_color_s* colors;
+  const ghostty_config_color_s* GHOSTTY_NULL_UNSPECIFIED colors;
   size_t len;
 } ghostty_config_color_list_s;
 
 // config.RepeatableCommand
 typedef struct {
-  const ghostty_command_s* commands;
+  const ghostty_command_s* GHOSTTY_NULL_UNSPECIFIED commands;
   size_t len;
 } ghostty_config_command_list_s;
 
@@ -605,7 +621,7 @@ typedef enum {
 } ghostty_target_tag_e;
 
 typedef union {
-  ghostty_surface_t surface;
+  ghostty_surface_t GHOSTTY_NULLABLE surface;
 } ghostty_target_u;
 
 typedef struct {
@@ -916,6 +932,14 @@ typedef struct {
   bool soft;
 } ghostty_action_reload_config_s;
 
+// apprt.action.WindowTheme
+typedef enum {
+  GHOSTTY_ACTION_WINDOW_THEME_CONFIG,
+  GHOSTTY_ACTION_WINDOW_THEME_SYSTEM,
+  GHOSTTY_ACTION_WINDOW_THEME_LIGHT,
+  GHOSTTY_ACTION_WINDOW_THEME_DARK,
+} ghostty_action_window_theme_e;
+
 // apprt.action.OpenUrlKind
 typedef enum {
   GHOSTTY_ACTION_OPEN_URL_KIND_UNKNOWN,
@@ -1063,6 +1087,7 @@ typedef enum {
   GHOSTTY_ACTION_COPY_TITLE_TO_CLIPBOARD,
   GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
   GHOSTTY_ACTION_RESIZE_WINDOW,
+  GHOSTTY_ACTION_SET_WINDOW_THEME,
   // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-action-enum): DO NOT REORDER (tag value).
   GHOSTTY_ACTION_TMUX_RECONCILE,
   // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-session-actions): append-only; order
@@ -1084,7 +1109,7 @@ typedef struct {
   uint64_t session_id;
   /// Session name. Borrowed: valid ONLY during the action callback — copy
   /// immediately. NOT NUL-terminated; use name_len. May be NULL when empty.
-  const uint8_t* name;
+  const uint8_t* GHOSTTY_NULLABLE name;
   uintptr_t name_len;
 } ghostty_action_tmux_session_changed_s;
 
@@ -1098,7 +1123,7 @@ typedef struct {
   /// Response body (raw block content). Borrowed: valid ONLY during the
   /// action callback — copy immediately. NOT NUL-terminated; use body_len.
   /// May be NULL when empty.
-  const uint8_t* body;
+  const uint8_t* GHOSTTY_NULLABLE body;
   uintptr_t body_len;
 } ghostty_action_tmux_command_response_s;
 
@@ -1145,6 +1170,7 @@ typedef union {
   ghostty_action_search_selected_s search_selected;
   ghostty_action_readonly_e readonly;
   ghostty_action_open_config_e open_config;
+  ghostty_action_window_theme_e set_window_theme;
   /// tmux control mode reconcile payload (opaque *TmuxReconcilePayload).
   /// Read via the ghostty_tmux_* accessor functions. Ownership transfers to
   /// the C consumer: the apprt does NOT auto-free it after the callback — the
@@ -1193,14 +1219,14 @@ typedef struct {
   uintptr_t pane_id;
   uintptr_t width;
   uintptr_t height;
-  void *viewer_terminal;
-  void *viewer_pane;
-  const void *layout;
-  const char *title;
+  void *GHOSTTY_NULL_UNSPECIFIED viewer_terminal;
+  void *GHOSTTY_NULL_UNSPECIFIED viewer_pane;
+  const void *GHOSTTY_NULL_UNSPECIFIED layout;
+  const char *GHOSTTY_NULL_UNSPECIFIED title;
   uintptr_t title_len;
-  const uintptr_t *window_ids;
+  const uintptr_t *GHOSTTY_NULL_UNSPECIFIED window_ids;
   uintptr_t window_ids_len;
-  const uintptr_t *pane_ids;
+  const uintptr_t *GHOSTTY_NULL_UNSPECIFIED pane_ids;
   uintptr_t pane_ids_len;
   // ROOTSHELL-TMUX: ensure_window display index (id=tmux-window-order)
   uintptr_t window_index;
@@ -1209,12 +1235,17 @@ typedef struct {
   // "not zoomed" (id=tmux-zoom)
   uintptr_t zoomed_pane_id;
   bool has_zoomed_pane_id;
+  // ROOTSHELL-TMUX: sync_begin only; changes when another tmux client took over
+  // the gateway (id=snapshot-client-generation)
+  uintptr_t client_generation;
 } ghostty_tmux_op_s;
 
 typedef enum {
   GHOSTTY_TMUX_LAYOUT_PANE = 0,
   GHOSTTY_TMUX_LAYOUT_HORIZONTAL = 1,
   GHOSTTY_TMUX_LAYOUT_VERTICAL = 2,
+  // ROOTSHELL-TMUX: no tiled pane; every pane floats (id=tmux-floating-panes)
+  GHOSTTY_TMUX_LAYOUT_EMPTY = 3,
 } ghostty_tmux_layout_kind_e;
 
 typedef struct {
@@ -1231,61 +1262,87 @@ GHOSTTY_API uintptr_t ghostty_tmux_reconcile_op_count(void*);
 GHOSTTY_API bool ghostty_tmux_reconcile_op(void*, uintptr_t, ghostty_tmux_op_s*);
 GHOSTTY_API void ghostty_tmux_reconcile_free(void*);
 GHOSTTY_API void ghostty_tmux_layout_info(const void*, ghostty_tmux_layout_info_s*);
-GHOSTTY_API const void* ghostty_tmux_layout_child(const void*, uintptr_t);
-GHOSTTY_API ghostty_surface_t ghostty_surface_new_tmux_pane(
+GHOSTTY_API const void* GHOSTTY_NULLABLE ghostty_tmux_layout_child(const void*, uintptr_t);
+
+// ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=ghostty-h-tmux-floating): a window
+// layout's floating panes (tmux 3.8+), read from the root layout a set_layout
+// op carries. Mirrors CTmuxFloatingPane in src/apprt/embedded.zig.
+typedef struct {
+  uintptr_t pane_id;
+  // Content area in window cells; x/y may be negative.
+  intptr_t x;
+  intptr_t y;
+  uintptr_t width;
+  uintptr_t height;
+  // 0 is the front.
+  uintptr_t z;
+  // Still shown while the window is zoomed (new-pane -A).
+  bool above_zoom;
+  // Minimized by a client: hidden until shown again.
+  bool minimized;
+} ghostty_tmux_floating_pane_s;
+
+// 2 when the layout came as tmux 3.8's JSON (floating panes reported, the
+// floating pane commands available); 1 for the legacy layout string.
+GHOSTTY_API uintptr_t ghostty_tmux_layout_format(const void*);
+GHOSTTY_API uintptr_t ghostty_tmux_layout_floating_count(const void*);
+// Back to front.
+GHOSTTY_API bool ghostty_tmux_layout_floating(const void*, uintptr_t, ghostty_tmux_floating_pane_s*);
+// ROOTSHELL-TMUX END FROZEN-ABI (id=ghostty-h-tmux-floating)
+GHOSTTY_API ghostty_surface_t GHOSTTY_NULLABLE ghostty_surface_new_tmux_pane(
     ghostty_app_t,
     ghostty_surface_t,
     uintptr_t window_id,
     uintptr_t pane_id,
-    void* viewer_terminal,
-    void* viewer_pane,
+    void* GHOSTTY_NULLABLE viewer_terminal,
+    void* GHOSTTY_NULLABLE viewer_pane,
     const ghostty_surface_config_s*);
 // RootShell extension: seed the effective config and semantic appearance
 // before the tmux child surface starts its renderer and IO threads.
-GHOSTTY_API ghostty_surface_t ghostty_surface_new_tmux_pane_with_theme(
+GHOSTTY_API ghostty_surface_t GHOSTTY_NULLABLE ghostty_surface_new_tmux_pane_with_theme(
     ghostty_app_t,
     ghostty_surface_t,
     uintptr_t window_id,
     uintptr_t pane_id,
-    void* viewer_terminal,
-    void* viewer_pane,
+    void* GHOSTTY_NULLABLE viewer_terminal,
+    void* GHOSTTY_NULLABLE viewer_pane,
     const ghostty_surface_config_s*,
     ghostty_config_t,
     ghostty_color_scheme_e);
 // ROOTSHELL-TMUX END FROZEN-ABI (id=ghostty-h-reconcile)
 
-typedef void (*ghostty_runtime_wakeup_cb)(void*);
+typedef void (*ghostty_runtime_wakeup_cb)(void* GHOSTTY_NULLABLE);
 typedef ghostty_clipboard_read_result_e (*ghostty_runtime_read_clipboard_cb)(
-    void*,
+    void* GHOSTTY_NULLABLE,
     ghostty_clipboard_e,
     void*,
-    const char* const*,
+    const char* const GHOSTTY_NONNULL* GHOSTTY_NONNULL,
     size_t,
     bool);
 typedef void (*ghostty_runtime_confirm_read_clipboard_cb)(
-    void*,
+    void* GHOSTTY_NULLABLE,
     const ghostty_clipboard_confirm_s*,
     void*,
     ghostty_clipboard_request_e);
-typedef void (*ghostty_runtime_write_clipboard_cb)(void*,
+typedef void (*ghostty_runtime_write_clipboard_cb)(void* GHOSTTY_NULLABLE,
                                                    ghostty_clipboard_e,
                                                    const ghostty_clipboard_content_s*,
                                                    size_t,
                                                    bool);
-typedef void (*ghostty_runtime_close_surface_cb)(void*, bool);
+typedef void (*ghostty_runtime_close_surface_cb)(void* GHOSTTY_NULLABLE, bool);
 typedef bool (*ghostty_runtime_action_cb)(ghostty_app_t,
                                           ghostty_target_s,
                                           ghostty_action_s);
 
 typedef struct {
-  void* userdata;
+  void* GHOSTTY_NULLABLE userdata;
   bool supports_selection_clipboard;
   ghostty_runtime_wakeup_cb wakeup_cb;
   ghostty_runtime_action_cb action_cb;
   ghostty_runtime_read_clipboard_cb read_clipboard_cb;
   ghostty_runtime_confirm_read_clipboard_cb confirm_read_clipboard_cb;
   ghostty_runtime_write_clipboard_cb write_clipboard_cb;
-  ghostty_runtime_close_surface_cb close_surface_cb;
+  ghostty_runtime_close_surface_cb GHOSTTY_NULLABLE close_surface_cb;
 } ghostty_runtime_config_s;
 
 // apprt.ipc.Target.Key
@@ -1295,7 +1352,7 @@ typedef enum {
 } ghostty_ipc_target_tag_e;
 
 typedef union {
-  char *klass;
+  char *GHOSTTY_NULLABLE klass;
 } ghostty_ipc_target_u;
 
 typedef struct {
@@ -1306,7 +1363,7 @@ typedef struct {
 // apprt.ipc.Action.NewWindow
 typedef struct {
   // This should be a null terminated list of strings.
-  const char **arguments;
+  const char *GHOSTTY_NULLABLE *GHOSTTY_NULLABLE arguments;
 } ghostty_ipc_action_new_window_s;
 
 typedef union {
@@ -1323,15 +1380,15 @@ typedef enum {
 //-------------------------------------------------------------------
 // Published API
 
-GHOSTTY_API int ghostty_init(uintptr_t, char**);
+GHOSTTY_API int ghostty_init(uintptr_t, char* GHOSTTY_NULLABLE* GHOSTTY_NONNULL);
 GHOSTTY_API void ghostty_cli_try_action(void);
 GHOSTTY_API ghostty_info_s ghostty_info(void);
 GHOSTTY_API const char* ghostty_translate(const char*);
 GHOSTTY_API void ghostty_string_free(ghostty_string_s);
 
-GHOSTTY_API ghostty_config_t ghostty_config_new();
-GHOSTTY_API void ghostty_config_free(ghostty_config_t);
-GHOSTTY_API ghostty_config_t ghostty_config_clone(ghostty_config_t);
+GHOSTTY_API ghostty_config_t GHOSTTY_NULLABLE ghostty_config_new();
+GHOSTTY_API void ghostty_config_free(ghostty_config_t GHOSTTY_NULLABLE);
+GHOSTTY_API ghostty_config_t GHOSTTY_NULLABLE ghostty_config_clone(ghostty_config_t);
 GHOSTTY_API void ghostty_config_load_cli_args(ghostty_config_t);
 GHOSTTY_API void ghostty_config_load_file(ghostty_config_t, const char*);
 GHOSTTY_API void ghostty_config_load_default_files(ghostty_config_t);
@@ -1346,11 +1403,11 @@ GHOSTTY_API uint32_t ghostty_config_diagnostics_count(ghostty_config_t);
 GHOSTTY_API ghostty_diagnostic_s ghostty_config_get_diagnostic(ghostty_config_t, uint32_t);
 GHOSTTY_API ghostty_string_s ghostty_config_open_path(void);
 
-GHOSTTY_API ghostty_app_t ghostty_app_new(const ghostty_runtime_config_s*,
+GHOSTTY_API ghostty_app_t GHOSTTY_NULLABLE ghostty_app_new(const ghostty_runtime_config_s*,
                                              ghostty_config_t);
 GHOSTTY_API void ghostty_app_free(ghostty_app_t);
 GHOSTTY_API void ghostty_app_tick(ghostty_app_t);
-GHOSTTY_API void* ghostty_app_userdata(ghostty_app_t);
+GHOSTTY_API void* GHOSTTY_NULLABLE ghostty_app_userdata(ghostty_app_t);
 GHOSTTY_API void ghostty_app_set_focus(ghostty_app_t, bool);
 GHOSTTY_API bool ghostty_app_key(ghostty_app_t, ghostty_input_key_s);
 GHOSTTY_API void ghostty_app_keyboard_changed(ghostty_app_t);
@@ -1369,10 +1426,10 @@ GHOSTTY_API void ghostty_presentation_set_allowed(bool);
 
 GHOSTTY_API ghostty_surface_config_s ghostty_surface_config_new();
 
-GHOSTTY_API ghostty_surface_t ghostty_surface_new(ghostty_app_t,
+GHOSTTY_API ghostty_surface_t GHOSTTY_NULLABLE ghostty_surface_new(ghostty_app_t,
                                                      const ghostty_surface_config_s*);
 GHOSTTY_API void ghostty_surface_free(ghostty_surface_t);
-GHOSTTY_API void* ghostty_surface_userdata(ghostty_surface_t);
+GHOSTTY_API void* GHOSTTY_NULLABLE ghostty_surface_userdata(ghostty_surface_t);
 GHOSTTY_API ghostty_app_t ghostty_surface_app(ghostty_surface_t);
 GHOSTTY_API ghostty_surface_config_s ghostty_surface_inherited_config(ghostty_surface_t, ghostty_surface_context_e);
 GHOSTTY_API void ghostty_surface_update_config(ghostty_surface_t, ghostty_config_t);
@@ -1398,10 +1455,55 @@ GHOSTTY_API void ghostty_surface_set_frame_rate_range(ghostty_surface_t,
 // / unavailable). running==true with a large tick age == a wedged link.
 GHOSTTY_API bool ghostty_surface_vsync_running(ghostty_surface_t);
 GHOSTTY_API int64_t ghostty_surface_vsync_last_tick_age_ms(ghostty_surface_t);
+// Renderer counters for the render bench (rootshell scripts/render-bench).
+// Every field only goes up; sample twice and subtract. Any thread.
+typedef struct {
+  uint64_t updates;            // frame updates that rebuilt cells
+  uint64_t draws;              // draw requests reaching the renderer
+  uint64_t frames;             // frames committed to the GPU
+  uint64_t frames_partial;     // of those, drawn as dirty-row strips
+  uint64_t frames_skipped;     // draw requests dropped, nothing changed
+  uint64_t rows_drawn;         // grid rows covered by committed frames
+  uint64_t pixels_drawn;       // target pixels covered by committed frames
+  uint64_t gpu_ns;             // GPU execution time of completed frames
+  uint64_t link_ticks;         // display link callbacks
+  uint64_t link_starts;        // display link resumes
+  uint64_t wakes_coalesced;    // output wakes folded into a later update
+  uint64_t verify_frames;      // frames compared against a full redraw
+  uint64_t verify_mismatches;  // of those, how many differed
+  uint64_t verify_bad_x;       // latest mismatch: first differing pixel
+  uint64_t verify_bad_y;
+  uint64_t verify_bad_rows;    // latest mismatch: pixel rows that differ
+} ghostty_render_stats_s;
+GHOSTTY_API void ghostty_surface_render_stats(ghostty_surface_t,
+                                              ghostty_render_stats_s*);
+// Process-wide renderer debug switches, bench only. Bits: 1 redraw even when
+// nothing changed, 2 always redraw the whole target, 4 old display link
+// start rule, 8 draw on every output wake, 16 verify frames against a full
+// redraw, 32 no per-row change tracking.
+GHOSTTY_API void ghostty_render_debug_set_flags(uint32_t);
 GHOSTTY_API void ghostty_surface_scroll_to_row_smooth(ghostty_surface_t, uintptr_t, double);
 GHOSTTY_API void ghostty_surface_set_bottom_inset(ghostty_surface_t, double);
+GHOSTTY_API void ghostty_surface_set_top_inset(ghostty_surface_t, double);
 GHOSTTY_API bool ghostty_surface_selection_handle_drag_begin(ghostty_surface_t, bool);
-GHOSTTY_API bool ghostty_surface_selection_viewport_visibility(ghostty_surface_t, bool*, bool*);
+// ROOTSHELL (id=typed-selection-clear): clear the selection as a typed key
+// does, for typed bytes sent without ghostty_surface_key.
+GHOSTTY_API void ghostty_surface_clear_selection_for_typing(ghostty_surface_t, bool is_escape);
+// ROOTSHELL (id=selection-geometry): where the selection's inclusive ends sit,
+// in viewport cells, without reading its text. An end above the viewport
+// reports the first cell; one below keeps its row past the grid.
+typedef struct {
+  uint32_t start_x;
+  uint32_t start_y;
+  uint32_t end_x;
+  uint32_t end_y;
+  bool start_above;
+  bool end_above;
+} ghostty_selection_geometry_s;
+GHOSTTY_API bool ghostty_surface_selection_geometry(ghostty_surface_t, ghostty_selection_geometry_s*);
+// ROOTSHELL (id=grid-origin): points from the surface's top left to its first
+// cell, a top inset included and a smooth scroll offset not.
+GHOSTTY_API void ghostty_surface_grid_origin(ghostty_surface_t, double* x, double* y);
 GHOSTTY_API void ghostty_surface_set_content_scale(ghostty_surface_t, double, double);
 GHOSTTY_API void ghostty_surface_set_focus(ghostty_surface_t, bool);
 GHOSTTY_API void ghostty_surface_set_occlusion(ghostty_surface_t, bool);
@@ -1423,7 +1525,7 @@ GHOSTTY_API ghostty_input_mods_e ghostty_surface_key_translation_mods(ghostty_su
 GHOSTTY_API bool ghostty_surface_key(ghostty_surface_t, ghostty_input_key_s);
 GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
                                                    ghostty_input_key_s,
-                                                   ghostty_binding_flags_e*);
+                                                   ghostty_binding_flags_e* GHOSTTY_NULLABLE);
 GHOSTTY_API void ghostty_surface_text(ghostty_surface_t, const char*, uintptr_t);
 GHOSTTY_API void ghostty_surface_send_input(ghostty_surface_t, const char*, uintptr_t);
 // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=ghostty-h-tmux-debug-snapshot)
@@ -1434,12 +1536,13 @@ GHOSTTY_API void ghostty_surface_send_input(ghostty_surface_t, const char*, uint
 // stream_handler.zig's TmuxDebugSnapshot byte-for-byte; append-only, bump
 // abi_version. See docs/tmux-control-mode-fork.md.
 //
-// viewer_state: 0 none, 1 startup, 2 resync, 3 command_queue, 4 defunct
+// viewer_state: 0 none, 1 startup, 2 resync, 3 command_queue, 4 defunct,
+//   5 waiting for a new tmux client (see ghostty_surface_tmux_link_lost)
 // parser_state: 0 inactive, 1 idle, 2 notification, 3 block, 4 broken
 // in_flight_cmd_kind: 0 none, 1 list_windows, 2 pane_history, 3 pane_visible,
 //   4 pane_state, 5 tmux_version, 6 subscribe_titles, 7 pane_mode_query,
 //   8 client_size, 9 continue_pane, 10 pane_color_report, 11 user,
-//   12 enable_pause, 13 user_query, 14 pane_snapshot
+//   12 enable_pause, 13 user_query, 14 pane_snapshot, 15 subscribe_layouts
 // parser_last_error/viewer_last_error: 0 none, 1 stray_byte_broken,
 //   2 buffer_overflow, 3 block_mismatch, 4 control_error, 5 unexpected_block,
 //   6 defunct, 7 sent_fifo_oom, 8 resync_rebuild_failed
@@ -1526,6 +1629,14 @@ GHOSTTY_API void ghostty_surface_tmux_reset_prioritized(ghostty_surface_t, uintp
 // otherwise. Unlike tmux_resume this NEVER creates a viewer or enters control
 // mode, so it is safe to queue on a cadence without tracking in-flight messages.
 GHOSTTY_API void ghostty_surface_tmux_reprobe(ghostty_surface_t); // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-tmux-reprobe)
+// The app now shows the windows of the client a sync_begin named. For the
+// gateway (before its first pane is created) and for each pane it keeps.
+GHOSTTY_API void ghostty_surface_tmux_adopt_client(ghostty_surface_t, uintptr_t client_generation); // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-tmux-adopt-client)
+// The gateway's transport dropped; the next one starts a new tmux client. Keeps
+// the panes, discards their input, and rebuilds when that client announces itself.
+GHOSTTY_API void ghostty_surface_tmux_link_lost(ghostty_surface_t); // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-tmux-link-lost)
+// Ends control mode, but only while still waiting for a client after link_lost.
+GHOSTTY_API void ghostty_surface_tmux_end_without_client(ghostty_surface_t); // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-tmux-end-without-client)
 // Heartbeat nudge: retry pane work deferred by bounded renderer-lock timeouts
 // and re-send a dropped topology snapshot. Cheap/idempotent when idle.
 GHOSTTY_API void ghostty_surface_tmux_flush_deferred(ghostty_surface_t); // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-tmux-flush-deferred)
@@ -1546,10 +1657,73 @@ GHOSTTY_API void ghostty_surface_tmux_force_exit(ghostty_surface_t); // ROOTSHEL
 // Applies within one frame. If the new set cannot be built (allocation
 // failure, no valid needles), the surface falls back to masking ALL text
 // until a valid set arrives — only an explicit count==0 disables.
-GHOSTTY_API void ghostty_surface_set_redact(ghostty_surface_t, const char* const*, uintptr_t, uint32_t, uint32_t);
+GHOSTTY_API void ghostty_surface_set_redact(ghostty_surface_t, const char* const GHOSTTY_NONNULL* GHOSTTY_NULLABLE, uintptr_t, uint32_t, uint32_t);
 // ROOTSHELL-REDACT END FROZEN-ABI (id=ghostty-h-set-redact)
 
-GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);
+// ROOTSHELL-PREDICT BEGIN FROZEN-ABI (id=ghostty-h-prediction)
+// Typing prediction for remote sessions: typed text is drawn before the
+// server echoes it and checked against the screen as output arrives.
+// Display-only; adaptive (shown only on slow echo round trips). Call from
+// the same serial queue that calls ghostty_surface_free.
+typedef enum {
+  GHOSTTY_PREDICTION_OFF = 0,
+  // Server receipt assumed after the measured echo round trip.
+  GHOSTTY_PREDICTION_DEADLINE = 1,
+  // Server receipt reported via ghostty_surface_prediction_ack, and the
+  // arrival of what followed via ghostty_surface_prediction_echoed.
+  GHOSTTY_PREDICTION_ACKED = 2,
+} ghostty_prediction_mode_e;
+GHOSTTY_API void ghostty_surface_set_prediction(ghostty_surface_t, ghostty_prediction_mode_e);
+// Bytes the user typed that the app sent to the session itself (not through
+// ghostty_surface_key). Never paste or terminal replies.
+GHOSTTY_API void ghostty_surface_prediction_input(ghostty_surface_t, const char*, uintptr_t);
+// The server has received all input sent at or before sent_before_ns
+// (CLOCK_UPTIME_RAW nanoseconds). rtt_ns is the receipt's round trip, or 0; it
+// seeds the estimate until an echo is measured.
+GHOSTTY_API void ghostty_surface_prediction_ack(ghostty_surface_t, uint64_t, uint64_t);
+// The output that followed all input sent at or before sent_before_ns has
+// arrived. Acked mode needs this after every receipt: until then a key with no
+// echo counts as late, not refused.
+GHOSTTY_API void ghostty_surface_prediction_echoed(ghostty_surface_t, uint64_t);
+// Call right before sending typed input (either path). Returns whether to
+// request a server receipt for its write; the next noted input is judged by
+// that decision. False on fast links, where timing judges predictions.
+GHOSTTY_API bool ghostty_surface_prediction_begin_input(ghostty_surface_t);
+// Show predictions once the echo round trip is above show_ms milliseconds (60
+// by default; 0 restores the default). They hide again at two thirds of it.
+// Kept across mode changes.
+GHOSTTY_API void ghostty_surface_set_prediction_show_threshold(ghostty_surface_t, uint32_t);
+// Whether predictions are underlined on very slow links and long stalls (the
+// default). Kept across mode changes.
+GHOSTTY_API void ghostty_surface_set_prediction_underline(ghostty_surface_t, bool);
+// Whether keys given to ghostty_surface_key are written to the pty (the
+// default). Off for a surface whose keys the app delivers to the program
+// itself: bindings and typing prediction still see each key.
+GHOSTTY_API void ghostty_surface_set_key_output(ghostty_surface_t, bool);
+// Whether the key last given to ghostty_surface_key was taken by a binding
+// or suppressed by surface state (read-only mode, VT Keyboard Action Mode, or
+// an exited process) and did not go on to the program. Reads no surface.
+// Call right after ghostty_surface_key, on the same thread.
+GHOSTTY_API bool ghostty_last_key_taken_by_binding(void);
+// Whether keyboard/typed input to the running program is currently suppressed
+// on this surface (read-only mode, VT Keyboard Action Mode, or exited process).
+GHOSTTY_API bool ghostty_surface_input_suppressed(ghostty_surface_t);
+// Ring shared between Pipe's IO thread and the embedder's response-pipe reader
+// so each encoded key's exact prediction timestamp travels with the pipe bytes
+// carrying that key. Must outlive the surface.
+#define GHOSTTY_PREDICTION_RECEIPT_RING_CAP 256
+typedef struct {
+  uint64_t queued_count;
+  uint64_t write_begin;
+  uint64_t written_count;
+  uint64_t target_bytes[GHOSTTY_PREDICTION_RECEIPT_RING_CAP];
+  uint64_t noted_ns[GHOSTTY_PREDICTION_RECEIPT_RING_CAP];
+} ghostty_prediction_receipt_ring_s;
+GHOSTTY_API void ghostty_surface_set_response_receipt_target(ghostty_surface_t, ghostty_prediction_receipt_ring_s* GHOSTTY_NULLABLE);
+// ROOTSHELL-PREDICT END FROZEN-ABI (id=ghostty-h-prediction)
+
+GHOSTTY_API void ghostty_surface_paste_text(ghostty_surface_t, const char*, uintptr_t);
+GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char* GHOSTTY_NULLABLE, uintptr_t);
 GHOSTTY_API bool ghostty_surface_mouse_captured(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,
                                                  ghostty_input_mouse_state_e,
@@ -1594,30 +1768,112 @@ GHOSTTY_API void ghostty_surface_free_text(ghostty_surface_t, ghostty_text_s*);
 GHOSTTY_API uintptr_t ghostty_surface_total_rows(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_display_scrollbar(ghostty_surface_t,
                                                    ghostty_action_scrollbar_s*);
-GHOSTTY_API const char* ghostty_surface_dump_primary_screen(ghostty_surface_t, uintptr_t*);
+GHOSTTY_API const char* GHOSTTY_NULLABLE ghostty_surface_dump_primary_screen(ghostty_surface_t, uintptr_t*);
 GHOSTTY_API void ghostty_surface_free_dump(const char*, uintptr_t);
 GHOSTTY_API bool ghostty_surface_is_alternate_active(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_try_is_alternate_active(ghostty_surface_t, bool*);
+// ROOTSHELL FROZEN-ABI (id=embedded-restoration-snapshot): only append fields.
+// `ptr` holds VT bytes that rebuild the terminal in a fresh surface (both
+// screens, modes, keyboard stacks, saved cursors, margins, pen and cursor);
+// free it with ghostty_surface_free_dump(ptr, len). The primary screen dump
+// occupies [primary_offset, primary_offset + primary_len). `parsed_bytes` is
+// the ghostty_surface_parsed_bytes value the snapshot reflects. `capture` is
+// greater than that of every earlier capture of the same surface. No
+// snapshot is given while the parser is inside a sequence.
+typedef struct {
+  const char* GHOSTTY_NULL_UNSPECIFIED ptr;
+  uintptr_t len;
+  uintptr_t primary_offset;
+  uintptr_t primary_len;
+  uint64_t parsed_bytes;
+  uint64_t capture;
+} ghostty_surface_restoration_s;
+GHOSTTY_API bool ghostty_surface_restoration_snapshot(ghostty_surface_t,
+                                                      ghostty_surface_restoration_s*);
+// The same for an embedder that stores the primary screen dump alone: `ptr`
+// holds only that dump, with the same `parsed_bytes` and `capture`.
+GHOSTTY_API bool ghostty_surface_scrollback_capture(ghostty_surface_t,
+                                                    ghostty_surface_restoration_s*);
+// Bytes written to the surface's pty that the terminal has parsed so far.
+GHOSTTY_API uint64_t ghostty_surface_parsed_bytes(ghostty_surface_t);
+
+// ROOTSHELL BEGIN FROZEN-ABI (id=embedded-snapshot-restore): only append.
+// Restore a terminal sent in the binary snapshot format (GHOSTSNP) straight
+// into a surface as its bytes arrive. Feed whatever the transport delivers:
+// the restore says when the screen can be shown and where the snapshot ends.
+// A snapshot it can't decode (a later format, damage) is skipped: it finishes
+// without becoming READY, and the output after it can still be shown.
+typedef void* ghostty_snapshot_restore_t;
+typedef enum {
+  // More bytes are needed.
+  GHOSTTY_SNAPSHOT_RESTORE_MORE = 0,
+  // The screen is decoded: apply it to a surface or discard it.
+  GHOSTTY_SNAPSHOT_RESTORE_READY = 1,
+  // The snapshot ended; `trailing` is what followed it.
+  GHOSTTY_SNAPSHOT_RESTORE_FINISHED = 2,
+  // Not framed as a snapshot; the stream can't be read on.
+  GHOSTTY_SNAPSHOT_RESTORE_FAILED = 3,
+} ghostty_snapshot_restore_state_e;
+typedef struct {
+  ghostty_snapshot_restore_state_e state;
+  // The snapshot's grid, from READY on.
+  uint16_t cols;
+  uint16_t rows;
+  // How much scrollback each screen will have once it has all arrived.
+  uint64_t history_rows_primary;
+  uint64_t history_rows_alternate;
+  // FINISHED only: the bytes fed past the end of the snapshot. Owned by the
+  // restore, valid until it is fed again or freed.
+  const uint8_t* GHOSTTY_NULL_UNSPECIFIED trailing;
+  uintptr_t trailing_len;
+} ghostty_snapshot_restore_s;
+typedef enum {
+  GHOSTTY_SNAPSHOT_APPLY_APPLIED = 0,
+  // The surface's grid is not the snapshot's and force was false.
+  GHOSTTY_SNAPSHOT_APPLY_GRID = 1,
+  // This surface can't take a snapshot.
+  GHOSTTY_SNAPSHOT_APPLY_REFUSED = 2,
+} ghostty_snapshot_apply_e;
+// The surface is the one the snapshot is meant for, if there is one yet: its
+// image storage limit decides which of the snapshot's images are kept. With
+// a surface, call from its API thread.
+GHOSTTY_API ghostty_snapshot_restore_t GHOSTTY_NULLABLE ghostty_snapshot_restore_new(
+    ghostty_surface_t GHOSTTY_NULLABLE);
+GHOSTTY_API void ghostty_snapshot_restore_free(ghostty_snapshot_restore_t GHOSTTY_NULLABLE);
+// The surface is the one the snapshot was applied to, or NULL before that
+// and after a discard. With a surface, call from its API thread.
+GHOSTTY_API void ghostty_snapshot_restore_feed(ghostty_snapshot_restore_t,
+                                               ghostty_surface_t GHOSTTY_NULLABLE,
+                                               const uint8_t* GHOSTTY_NULLABLE,
+                                               uintptr_t,
+                                               ghostty_snapshot_restore_s*);
+GHOSTTY_API ghostty_snapshot_apply_e ghostty_surface_apply_snapshot(
+    ghostty_surface_t, ghostty_snapshot_restore_t, bool force);
+GHOSTTY_API void ghostty_snapshot_restore_discard(ghostty_snapshot_restore_t);
+// The grid of the terminal the surface draws, without waiting. False when
+// the terminal is busy or has no size yet.
+GHOSTTY_API bool ghostty_surface_terminal_grid(ghostty_surface_t, uint16_t*, uint16_t*);
+// ROOTSHELL END FROZEN-ABI (id=embedded-snapshot-restore)
 
 #ifdef __APPLE__
 GHOSTTY_API void ghostty_surface_set_display_id(ghostty_surface_t, uint32_t);
-GHOSTTY_API void* ghostty_surface_quicklook_font(ghostty_surface_t);
+GHOSTTY_API void* GHOSTTY_NULLABLE ghostty_surface_quicklook_font(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_quicklook_word(ghostty_surface_t, ghostty_text_s*);
 
 // Texture callback for visionOS curved display support.
 // Called after each frame is rendered with the IOSurface pointer, width, and height.
 // This allows external code to capture rendered frames for display on curved surfaces.
-typedef void (*ghostty_texture_callback)(void* userdata,
-                                         void* iosurface,
+typedef void (*ghostty_texture_callback)(void* GHOSTTY_NULLABLE userdata,
+                                         void* GHOSTTY_NULLABLE iosurface,
                                          unsigned long width,
                                          unsigned long height);
 GHOSTTY_API void ghostty_surface_set_texture_callback(ghostty_surface_t,
-                                                         ghostty_texture_callback,
-                                                         void* userdata);
+                                                         ghostty_texture_callback GHOSTTY_NULLABLE,
+                                                         void* GHOSTTY_NULLABLE userdata);
 GHOSTTY_API int ghostty_surface_get_slave_fd(ghostty_surface_t);
 #endif
 
-GHOSTTY_API ghostty_inspector_t ghostty_surface_inspector(ghostty_surface_t);
+GHOSTTY_API ghostty_inspector_t GHOSTTY_NULLABLE ghostty_surface_inspector(ghostty_surface_t);
 GHOSTTY_API void ghostty_inspector_free(ghostty_surface_t);
 GHOSTTY_API void ghostty_inspector_set_focus(ghostty_inspector_t, bool);
 GHOSTTY_API void ghostty_inspector_set_content_scale(ghostty_inspector_t, double, double);
@@ -1649,6 +1905,10 @@ GHOSTTY_API void ghostty_set_window_background_blur(ghostty_app_t, void*);
 
 // Benchmark API, if available.
 GHOSTTY_API bool ghostty_benchmark_cli(const char*, const char*);
+
+#if defined(__clang__)
+  #pragma clang assume_nonnull end
+#endif
 
 #ifdef __cplusplus
 }

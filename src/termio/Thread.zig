@@ -200,8 +200,7 @@ pub fn threadMain(self: *Thread, io: *termio.Termio) void {
             },
 
             else => {
-                const str = std.fmt.allocPrint(
-                    alloc,
+                const str = alloc.print(
                     \\error starting IO thread: {}
                     \\
                     \\The underlying shell or command was unable to be started.
@@ -240,7 +239,7 @@ fn threadMain_(self: *Thread, io: *termio.Termio) !void {
     // Right now, on Darwin, `std.Thread.setName` can only name the current
     // thread, and we have no way to get the current thread from within it,
     // so instead we use this code to name the thread instead.
-    if (builtin.os.tag.isDarwin()) {
+    if (builtin.target.os.tag.isDarwin()) {
         internal_os.macos.pthread_setname_np(&"io".*);
     }
 
@@ -307,8 +306,12 @@ fn drainMailbox(
     // ENOUGH to not mess up throughput on producers.
     var redraw: bool = false;
     while (mailbox.pop(global.io())) |message| {
-        // If we have a message we always redraw
-        redraw = true;
+        // Writes to the pty don't change anything we draw, and whatever
+        // the child prints in response queues its own redraw.
+        redraw = redraw or switch (message) {
+            .write_small, .write_stable, .write_alloc => false,
+            else => true,
+        };
 
         log.debug("mailbox message={s}", .{@tagName(message)});
         switch (message) {
@@ -358,8 +361,8 @@ fn drainMailbox(
                 defer io.tmux_mutex.unlock(global.io());
                 io.terminal_stream.handler.tmux_unlocked_io = true;
                 defer io.terminal_stream.handler.tmux_unlocked_io = false;
-                defer v.alloc.free(v.data);
-                io.terminal_stream.handler.tmuxQueuePaneCommand(v.data);
+                defer v.destroy();
+                io.terminal_stream.handler.tmuxQueuePaneCommand(v);
             },
             .tmux_query_command => |v| { // ROOTSHELL-TMUX (id=thread-query-command)
                 // Same locking rationale as .tmux_set_client_size.
@@ -371,7 +374,7 @@ fn drainMailbox(
                     v.alloc.free(v.data);
                     v.alloc.destroy(v);
                 }
-                io.terminal_stream.handler.tmuxQueueQueryCommand(v.data, v.tag);
+                io.terminal_stream.handler.tmuxQueueQueryCommand(v);
             },
             .tmux_send_keys => |v| { // ROOTSHELL-TMUX (id=thread-send-keys)
                 // Record the `.untracked` marker BEFORE writing, under
@@ -396,7 +399,7 @@ fn drainMailbox(
                 // per unwritten command line); the block-mismatch self-heal
                 // recovers, and a queueWrite error aborts the IO thread
                 // anyway. ROOTSHELL-TMUX (id=thread-tmux-write-record-atomic)
-                defer v.alloc.free(v.data);
+                defer v.destroy();
                 // One marker per command line: a batched payload carries
                 // several `\n`-terminated send-keys lines and tmux acks EACH
                 // line with one %begin/%end block. Hex bodies cannot contain
@@ -406,6 +409,10 @@ fn drainMailbox(
                 {
                     io.tmux_mutex.lockUncancelable(global.io());
                     defer io.tmux_mutex.unlock(global.io());
+                    // Typed at a dead link: drop it rather than hand it to
+                    // whatever reads the next one first. ROOTSHELL-TMUX
+                    // (id=streamhandler-new-client)
+                    if (!io.terminal_stream.handler.tmuxAcceptsInput(v)) continue;
                     io.terminal_stream.handler.recordTmuxUntrackedSend(@max(1, line_count));
                 }
                 io.queueWrite(data, v.data, self.flags.linefeed_mode) catch |err| {
@@ -425,11 +432,13 @@ fn drainMailbox(
             .tmux_track_command => |v| { // ROOTSHELL-TMUX (id=thread-track-command)
                 // Record the `.tracked` marker before writing (same
                 // rationale as send-keys; id=thread-tmux-write-record-atomic).
-                defer v.alloc.free(v.data);
+                defer v.destroy();
                 {
                     io.tmux_mutex.lockUncancelable(global.io());
                     defer io.tmux_mutex.unlock(global.io());
-                    io.terminal_stream.handler.recordTmuxTrackedSend();
+                    // Meant for a client that is gone.
+                    // ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+                    if (!io.terminal_stream.handler.tmuxBeginWrite(v)) continue;
                 }
                 io.queueWrite(data, v.data, self.flags.linefeed_mode) catch |err| {
                     // Same stale-marker rationale as send-keys above.
@@ -441,6 +450,8 @@ fn drainMailbox(
                     io.terminal_stream.handler.tmuxForceResync();
                 };
             },
+            // ROOTSHELL-TMUX (id=termio-msg-adopt-client)
+            .tmux_adopt_client => |v| v.target.* = v.generation,
             .tmux_detach => { // ROOTSHELL-TMUX (id=thread-detach)
                 // Same locking rationale as .tmux_set_client_size.
                 io.tmux_mutex.lockUncancelable(global.io());
@@ -532,6 +543,23 @@ fn drainMailbox(
                 defer io.terminal_stream.handler.tmux_unlocked_io = false;
                 io.terminal_stream.handler.tmuxResumeResendProbe();
             },
+            .tmux_link_lost => { // ROOTSHELL-TMUX (id=thread-link-lost)
+                // Viewer/dcs state only, same locking as `.tmux_recover`.
+                io.tmux_mutex.lockUncancelable(global.io());
+                defer io.tmux_mutex.unlock(global.io());
+                // The read thread may have executed it already.
+                // ROOTSHELL-TMUX (id=termio-tmux-link-lost-barrier)
+                if (io.tmux_link_lost_pending.cmpxchgStrong(
+                    true,
+                    false,
+                    .acquire,
+                    .monotonic,
+                ) == null) {
+                    io.terminal_stream.handler.tmux_unlocked_io = true;
+                    defer io.terminal_stream.handler.tmux_unlocked_io = false;
+                    io.terminal_stream.handler.tmuxLinkLost();
+                }
+            },
             .tmux_reset => { // ROOTSHELL-TMUX (id=thread-reset)
                 // forceReset does everything forceResync does (command pipeline +
                 // parser realign — viewer/dcs state only) PLUS flags every pane for
@@ -560,7 +588,7 @@ fn drainMailbox(
                     );
                 }
             },
-            .tmux_force_exit => { // ROOTSHELL-TMUX (id=thread-force-exit)
+            .tmux_force_exit, .tmux_end_without_client => { // ROOTSHELL-TMUX (id=thread-force-exit)
                 // Same locking rationale as `.tmux_resume_abort`: tearing down the
                 // viewer + emitting the empty-topology snapshot touches state the
                 // renderer reads, uses messageWriter, and pokes the VT parser
@@ -573,11 +601,19 @@ fn drainMailbox(
                 // id=streamhandler-unlocked-io).
                 io.terminal_stream.handler.tmux_unlocked_io = true;
                 defer io.terminal_stream.handler.tmux_unlocked_io = false;
+                // The client may have arrived after the app gave up on it.
+                if (message == .tmux_end_without_client and
+                    !io.terminal_stream.handler.tmuxAwaitingClient()) continue;
+                // What the shell printed while we waited for tmux; the teardown
+                // frees it. ROOTSHELL-TMUX (id=streamhandler-shell-output)
+                var shell_output = io.terminal_stream.handler.tmuxTakeShellOutput();
+                defer shell_output.deinit(io.alloc);
                 io.terminal_stream.handler.tmuxForceExit();
                 // Force the VT parser out of DCS passthrough back to ground so the
                 // gateway's shell output renders normally (same as resume_abort);
                 // there may be no further bytes to trigger dcsConsumeGroundRequest.
                 io.terminal_stream.parser.state = .ground;
+                if (shell_output.items.len > 0) io.terminal_stream.nextSlice(shell_output.items);
             },
             .kitty_clipboard_grant_read => |v| {
                 defer v.alloc.free(v.pw);
@@ -608,6 +644,7 @@ fn drainMailbox(
                     self.flags.linefeed_mode,
                 );
             },
+            .arm_prediction_receipt => |noted_ns| io.armPredictionReceipt(noted_ns),
         }
     }
 

@@ -18,7 +18,7 @@ pub fn parseFormatStruct(
     str: []const u8,
     delimiter: u8,
 ) ParseError!T {
-    const fields = @typeInfo(T).@"struct".fields;
+    const fields = @typeInfo(T).@"struct".field_names;
     var it = std.mem.splitScalar(u8, str, delimiter);
     var result: T = undefined;
 
@@ -28,7 +28,7 @@ pub fn parseFormatStruct(
     // window_name (last field) can contain spaces.
     const last_is_string = comptime blk: {
         const last = fields[fields.len - 1];
-        break :blk @field(Variable, last.name).Type() == []const u8;
+        break :blk @field(Variable, last).Type() == []const u8;
     };
 
     inline for (fields, 0..) |field, i| {
@@ -36,8 +36,8 @@ pub fn parseFormatStruct(
             it.rest()
         else
             it.next() orelse return error.MissingEntry;
-        @field(result, field.name) = Variable.parse(
-            @field(Variable, field.name),
+        @field(result, field) = Variable.parse(
+            @field(Variable, field),
             part,
         ) catch return error.FormatError;
     }
@@ -87,7 +87,7 @@ pub fn format(
 pub fn FormatStruct(comptime vars: []const Variable) type {
     var names: [vars.len][]const u8 = undefined;
     var types: [vars.len]type = undefined;
-    var attrs: [vars.len]std.builtin.Type.StructField.Attributes = undefined;
+    var attrs: [vars.len]std.lang.Type.Struct.FieldAttributes = undefined;
 
     for (vars, &names, &types, &attrs) |variable, *name, *ty, *attr| {
         name.* = @tagName(variable);
@@ -170,6 +170,10 @@ pub const Variable = enum {
     session_id,
     /// Server version (e.g., `3.5a`).
     version,
+    /// Server process id.
+    pid,
+    /// When the server started, in seconds since the epoch.
+    start_time,
     /// 1 if window is the current window in the session.
     window_active,
     /// Unique window ID prefixed with `@` (e.g., `@0`, `@42`).
@@ -189,6 +193,9 @@ pub const Variable = enum {
     /// encodes pane dimensions as `WxH,X,Y[,ID]` with `{...}` for horizontal
     /// splits and `[...]` for vertical splits.
     window_layout,
+    /// The layout as shown: while zoomed, the zoomed pane and the floating
+    /// panes kept above it. ROOTSHELL-TMUX (id=tmux-floating-panes)
+    window_visible_layout,
     /// Name of window.
     window_name,
     /// Pane wrap flag.
@@ -244,7 +251,10 @@ pub const Variable = enum {
             .pane_private_modes,
             .pane_tabs,
             .version,
+            .pid,
+            .start_time,
             .window_layout,
+            .window_visible_layout,
             .window_name,
             => value,
         };
@@ -290,7 +300,10 @@ pub const Variable = enum {
             .pane_private_modes,
             .pane_tabs,
             .version,
+            .pid,
+            .start_time,
             .window_layout,
+            .window_visible_layout,
             .window_name,
             => []const u8,
         };

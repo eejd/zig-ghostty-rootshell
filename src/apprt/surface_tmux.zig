@@ -201,6 +201,10 @@ pub const TmuxTopologySnapshot = struct {
     /// reconcile planner pass viewer-owned terminal pointers to child surfaces.
     panes: []const PaneRef,
 
+    /// Which tmux client listed these windows: it changes when another one takes
+    /// over the gateway. ROOTSHELL-TMUX (id=snapshot-client-generation)
+    client_generation: u32 = 0,
+
     /// Create a snapshot by deep-copying `windows`. Each window's
     /// layout tree is cloned into a dedicated arena so the snapshot
     /// is independent of the source memory.
@@ -234,6 +238,7 @@ pub const TmuxTopologySnapshot = struct {
                 .active_pane_id = window.active_pane_id,
                 .index = window.index,
                 .zoomed = window.zoomed,
+                .zoomed_pane_id = window.zoomed_pane_id, // ROOTSHELL-TMUX (id=tmux-floating-panes)
                 .name = try arena_alloc.dupe(u8, window.name),
             };
             // Resolve the tab title with the same precedence as the live path
